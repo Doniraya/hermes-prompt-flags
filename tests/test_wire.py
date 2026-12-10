@@ -66,6 +66,25 @@ def test_chat_completions_preserves_existing_effort_carrier_style() -> None:
     )
     assert out_bare["reasoning_effort"] == "low"
 
+    # 5) Local chat_completions effort clamping for narrow model ladders
+    req_glm: dict[str, Any] = {
+        "model": "zai/glm-5.2",
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
+    out_glm, _ = apply_override_to_request(
+        req_glm, TurnOverride(reasoning_effort="xhigh"), api_mode="chat_completions"
+    )
+    assert out_glm["reasoning_effort"] == "max"
+
+    req_kimi: dict[str, Any] = {
+        "model": "moonshot/kimi-k2.5",
+        "messages": [{"role": "user", "content": "Hi"}],
+    }
+    out_kimi, _ = apply_override_to_request(
+        req_kimi, TurnOverride(reasoning_effort="xhigh"), api_mode="chat_completions"
+    )
+    assert out_kimi["reasoning_effort"] == "high"
+
 
 def test_codex_responses_shapes_reasoning_and_clamps_wire_levels() -> None:
     req: dict[str, Any] = {
@@ -168,24 +187,77 @@ def test_anthropic_messages_handles_none_adaptive_legacy_and_model_switches() ->
     assert out_to_adaptive["output_config"] == {"effort": "xhigh"}
 
 
-def test_notools_removes_both_tools_and_tool_choice_and_model_overrides_target() -> None:
-    req: dict[str, Any] = {
+def test_notools_sets_tool_choice_none_and_preserves_tools_across_api_modes() -> None:
+    # chat_completions with tools: keep tools (preserves prompt cache), set tool_choice="none"
+    req_chat: dict[str, Any] = {
         "model": "gpt-5.4",
         "messages": [{"role": "user", "content": "Hi"}],
         "tools": [{"type": "function", "function": {"name": "terminal"}}],
         "tool_choice": "auto",
     }
-    out, changed = apply_override_to_request(
-        req,
+    out_chat, changed = apply_override_to_request(
+        req_chat,
         TurnOverride(model="gemini-3.8-flash", tools=False, temperature=0.3, max_tokens=512),
         api_mode="chat_completions",
     )
     assert changed is True
-    assert out["model"] == "gemini-3.8-flash"
-    assert "tools" not in out
-    assert "tool_choice" not in out
-    assert out["temperature"] == 0.3
-    assert out["max_tokens"] == 512
+    assert out_chat["model"] == "gemini-3.8-flash"
+    assert out_chat["tools"] == req_chat["tools"]
+    assert out_chat["tool_choice"] == "none"
+    assert out_chat["temperature"] == 0.3
+    assert out_chat["max_tokens"] == 512
+
+    # codex_responses with tools: keep tools, set tool_choice="none"
+    req_codex: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "input": [{"role": "user", "content": "Hi"}],
+        "tools": [{"type": "function", "name": "terminal"}],
+        "tool_choice": "auto",
+    }
+    out_codex, _ = apply_override_to_request(
+        req_codex, TurnOverride(tools=False), api_mode="codex_responses"
+    )
+    assert out_codex["tools"] == req_codex["tools"]
+    assert out_codex["tool_choice"] == "none"
+
+    # anthropic_messages with tools: keep tools, set tool_choice={"type": "none"}
+    # (also works when api_mode is inferred from Anthropic tool input_schema)
+    req_anth: dict[str, Any] = {
+        "model": "claude-opus-4-7",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "tools": [{"name": "terminal", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "auto"},
+    }
+    out_anth, _ = apply_override_to_request(
+        req_anth, TurnOverride(tools=False), api_mode="anthropic_messages"
+    )
+    assert out_anth["tools"] == req_anth["tools"]
+    assert out_anth["tool_choice"] == {"type": "none"}
+
+    out_anth_inferred, _ = apply_override_to_request(req_anth, TurnOverride(tools=False))
+    assert out_anth_inferred["tool_choice"] == {"type": "none"}
+
+    # Request without tools (or empty tools): remove tool_choice cleanly across all modes
+    for mode, base in (
+        ("chat_completions", {"model": "gpt-5.4", "messages": [{"role": "user", "content": "Hi"}]}),
+        ("codex_responses", {"model": "gpt-5.4", "input": [{"role": "user", "content": "Hi"}]}),
+        (
+            "anthropic_messages",
+            {"model": "claude-opus-4-7", "messages": [{"role": "user", "content": "Hi"}]},
+        ),
+    ):
+        req_absent: dict[str, Any] = {**base, "tool_choice": "auto"}
+        out_absent, _ = apply_override_to_request(
+            req_absent, TurnOverride(tools=False), api_mode=mode
+        )
+        assert "tools" not in out_absent
+        assert "tool_choice" not in out_absent
+
+        req_empty: dict[str, Any] = {**base, "tools": [], "tool_choice": "auto"}
+        out_empty, _ = apply_override_to_request(
+            req_empty, TurnOverride(tools=False), api_mode=mode
+        )
+        assert "tool_choice" not in out_empty
 
 
 def test_fallback_strips_flags_from_last_user_message_safely() -> None:

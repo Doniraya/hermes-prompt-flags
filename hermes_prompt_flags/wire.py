@@ -8,6 +8,14 @@ from typing import Any
 from .models import EFFORT_LEVELS, TurnOverride
 
 _OPENAI_COMPAT_EFFORTS: tuple[str, ...] = EFFORT_LEVELS
+_CHAT_NARROW_MODELS: tuple[tuple[tuple[str, ...], tuple[str, ...], dict[str, str] | None], ...] = (
+    (("glm-5.2",), ("high", "max"), {"xhigh": "max"}),
+    (("glm-5.3",), ("low", "medium", "high", "max"), None),
+    (("kimi-k3",), ("low", "high", "max"), {"medium": "high", "xhigh": "max"}),
+    (("kimi-k2",), ("low", "medium", "high"), None),
+    (("grok-4.6", "grok-4.7", "grok-5"), ("low", "medium", "high", "xhigh"), None),
+    (("grok-",), ("low", "medium", "high"), None),
+)
 _CODEX_GPT56_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
 _CODEX_LEGACY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh")
 _CODEX_NO_DISABLE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -64,12 +72,12 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS: tuple[str, ...] = (
 )
 
 
-def _local_clamp_effort(
+def _clamp_effort(
     effort: str,
     supported: Sequence[str],
     overrides: dict[str, str] | None = None,
 ) -> str:
-    """Nearest weaker level on EFFORT_LEVELS; if none weaker, weakest supported."""
+    """Clamp *effort* onto *supported*: nearest weaker level, else weakest supported."""
     if overrides and effort in overrides and overrides[effort] in supported:
         return overrides[effort]
     if effort in supported:
@@ -92,23 +100,12 @@ def _local_clamp_effort(
     return pool[0]
 
 
-def _clamp_for_chat(effort: str, model: str, provider: str, base_url: str) -> str:
-    """Use Hermes' canonical clamp_effort when importable, else local ladder clamping."""
-    try:
-        from agent.reasoning_effort import (  # type: ignore[import-not-found]
-            chat_endpoint_efforts,
-            clamp_effort,
-            route_effort_overrides,
-        )
-
-        supported = chat_endpoint_efforts(model, base_url)
-        overrides = route_effort_overrides(provider or "custom", model, base_url)
-        result = clamp_effort(effort, supported, overrides)
-        if isinstance(result, str) and result:
-            return result
-    except Exception:
-        pass
-    return _local_clamp_effort(effort, _OPENAI_COMPAT_EFFORTS)
+def _clamp_for_chat(effort: str, model: str) -> str:
+    model_low = model.strip().lower().rsplit("/", 1)[-1]
+    for prefixes, supported, overrides in _CHAT_NARROW_MODELS:
+        if any(p in model_low for p in prefixes):
+            return _clamp_effort(effort, supported, overrides)
+    return _clamp_effort(effort, _OPENAI_COMPAT_EFFORTS)
 
 
 def _clamp_for_codex(effort: str, model: str) -> str:
@@ -119,17 +116,7 @@ def _clamp_for_codex(effort: str, model: str) -> str:
         supported = _CODEX_GPT56_EFFORTS
     else:
         supported = _CODEX_LEGACY_EFFORTS
-
-    codex_overrides = {"minimal": "low"}
-    try:
-        from agent.reasoning_effort import clamp_effort
-
-        result = clamp_effort(effort, supported, codex_overrides)
-        if isinstance(result, str) and result:
-            return result
-    except Exception:
-        pass
-    return _local_clamp_effort(effort, supported, codex_overrides)
+    return _clamp_effort(effort, supported, {"minimal": "low"})
 
 
 def _infer_api_mode(request: dict[str, Any], api_mode: str) -> str:
@@ -139,6 +126,9 @@ def _infer_api_mode(request: dict[str, Any], api_mode: str) -> str:
     if isinstance(request.get("input"), list):
         return "codex_responses"
     if "thinking" in request or "output_config" in request:
+        return "anthropic_messages"
+    tools = request.get("tools")
+    if isinstance(tools, list) and any(isinstance(t, dict) and "input_schema" in t for t in tools):
         return "anthropic_messages"
     return "chat_completions"
 
@@ -153,10 +143,8 @@ def _strip_output_config_effort(updated: dict[str, Any]) -> None:
             updated.pop("output_config", None)
 
 
-def _apply_chat_effort(
-    updated: dict[str, Any], effort: str, model: str, provider: str, base_url: str
-) -> None:
-    clamped = _clamp_for_chat(effort, model, provider, base_url)
+def _apply_chat_effort(updated: dict[str, Any], effort: str, model: str) -> None:
+    clamped = _clamp_for_chat(effort, model)
 
     if "reasoning_effort" in updated:
         updated["reasoning_effort"] = clamped
@@ -252,14 +240,20 @@ def _apply_anthropic_effort(updated: dict[str, Any], effort: str, model: str) ->
         updated["max_tokens"] = budget + 4096
 
 
+def _disable_tools(updated: dict[str, Any], none_choice: Any) -> None:
+    """Forbid tool calls while keeping non-empty `tools` intact to preserve prompt caches."""
+    if updated.get("tools"):
+        updated["tool_choice"] = none_choice
+    else:
+        updated.pop("tool_choice", None)
+
+
 def apply_override_to_request(
     request: dict[str, Any],
     override: TurnOverride,
     *,
     api_mode: str = "",
     model: str = "",
-    provider: str = "",
-    base_url: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Return a shallow-copied request with *override* shaped for *api_mode*."""
     if override.is_empty:
@@ -273,11 +267,9 @@ def apply_override_to_request(
 
     effective_model = str(override.model or updated.get("model") or model or "")
 
-    if override.tools is False:
-        updated.pop("tools", None)
-        updated.pop("tool_choice", None)
-
     if effective_mode == "codex_responses":
+        if override.tools is False:
+            _disable_tools(updated, "none")
         if override.max_tokens is not None:
             updated["max_output_tokens"] = override.max_tokens
         if override.reasoning_effort is not None:
@@ -287,6 +279,8 @@ def apply_override_to_request(
         return updated, True
 
     if effective_mode == "anthropic_messages":
+        if override.tools is False:
+            _disable_tools(updated, {"type": "none"})
         if override.max_tokens is not None:
             updated["max_tokens"] = override.max_tokens
         if override.reasoning_effort is not None:
@@ -301,11 +295,13 @@ def apply_override_to_request(
         return updated, True
 
     # Default: chat_completions (OpenAI-compatible, OpenRouter, xAI, Ollama, custom proxies)
+    if override.tools is False:
+        _disable_tools(updated, "none")
     if override.max_tokens is not None:
         key = "max_output_tokens" if "max_output_tokens" in updated else "max_tokens"
         updated[key] = override.max_tokens
     if override.reasoning_effort is not None:
-        _apply_chat_effort(updated, override.reasoning_effort, effective_model, provider, base_url)
+        _apply_chat_effort(updated, override.reasoning_effort, effective_model)
     if override.temperature is not None:
         updated["temperature"] = override.temperature
     return updated, True

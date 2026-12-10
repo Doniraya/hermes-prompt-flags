@@ -143,8 +143,8 @@ def test_gateway_turn_persists_across_tool_loop_reverts_next_turn_and_renders_re
     )
     assert mw_1 is not None
     assert mw_1["request"]["reasoning_effort"] == "xhigh"
-    assert "tools" not in mw_1["request"]
-    assert "tool_choice" not in mw_1["request"]
+    assert mw_1["request"]["tools"] == base_req["tools"]
+    assert mw_1["request"]["tool_choice"] == "none"
 
     # Second call of the same turn-1 (tool loop continuation) keeps the same override
     mw_2 = llm_mw(
@@ -157,7 +157,8 @@ def test_gateway_turn_persists_across_tool_loop_reverts_next_turn_and_renders_re
     )
     assert mw_2 is not None
     assert mw_2["request"]["reasoning_effort"] == "xhigh"
-    assert "tools" not in mw_2["request"]
+    assert mw_2["request"]["tools"] == base_req["tools"]
+    assert mw_2["request"]["tool_choice"] == "none"
 
     # Receipt appended on flagged turn when show_receipt=True
     transformed = out_hook(
@@ -462,8 +463,64 @@ def test_isolated_load_matches_hermes_capability_probe() -> None:
         sys.modules.update(saved_modules)
 
 
+def test_gateway_resolves_session_id_via_session_store_without_core_imports() -> None:
+    ctx = _register_plugin()
+    pre_hook = ctx.hooks["pre_gateway_dispatch"]
+    post_hook = ctx.hooks["post_gateway_admission"]
+    llm_mw = ctx.middleware["llm_request"]
+
+    class FakeSessionStore:
+        def peek_session_id(self, session_key: str) -> str | None:
+            return "sess-existing-42" if session_key == "tg:dm:1001" else None
+
+    event = FakeMessageEvent(text="--high Check status", message_id="m-peek")
+    assert pre_hook(
+        event=event,
+        gateway=None,
+        session_store=FakeSessionStore(),
+        session_key="tg:dm:1001",
+    ) == {"action": "rewrite", "text": "Check status"}
+    assert (
+        post_hook(
+            session_key="tg:dm:1001",
+            platform="telegram",
+            source=event.source.to_dict(),
+            message_id="m-peek",
+            text="Check status",
+        )
+        is None
+    )
+
+    # Bound strictly to sess-existing-42: another session cannot consume it
+    req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "Check status"}],
+    }
+    assert (
+        llm_mw(
+            request=req,
+            session_id="sess-other",
+            turn_id="t-other",
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is None
+    )
+    res = llm_mw(
+        request=req,
+        session_id="sess-existing-42",
+        turn_id="t-real",
+        platform="telegram",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert res is not None
+    assert res["request"]["reasoning_effort"] == "high"
+
+
 def test_production_code_uses_safe_stdlib_only() -> None:
-    """Guardrail: production modules never touch network, env, secrets, or dynamic execution."""
+    """Guardrail: production modules use safe stdlib only and zero private Hermes core imports."""
     allowed_imports = {
         "__future__",
         "collections.abc",
@@ -473,9 +530,6 @@ def test_production_code_uses_safe_stdlib_only() -> None:
         "threading",
         "time",
         "typing",
-        # Optional Hermes core integrations wrapped in try/except ImportError:
-        "agent.reasoning_effort",
-        "gateway.session",
     }
     forbidden_calls = {"eval", "exec", "compile", "__import__", "open"}
 

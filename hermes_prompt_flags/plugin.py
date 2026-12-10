@@ -66,27 +66,40 @@ def _has_event_media(event: Any) -> bool:
     return isinstance(media_urls, (list, tuple)) and len(media_urls) > 0
 
 
-def _try_resolve_session_id(event: Any, gateway: Any, session_store: Any) -> str:
-    """Best-effort public lookup of an existing session_id without touching private APIs."""
+def _try_resolve_session_id(
+    event: Any, session_store: Any, extra: Mapping[str, Any] | None = None
+) -> str:
+    """Best-effort session_id lookup from hook arguments without private Hermes core imports."""
+    if extra:
+        direct_sid = extra.get("session_id")
+        if isinstance(direct_sid, str) and direct_sid:
+            return direct_sid
+
+    source = getattr(event, "source", None)
+    for holder in (event, source):
+        sid = getattr(holder, "session_id", None)
+        if isinstance(sid, str) and sid:
+            return sid
+
     if session_store is None:
         return ""
     peek = getattr(session_store, "peek_session_id", None)
     if not callable(peek):
         return ""
-    source = getattr(event, "source", None)
-    config = getattr(gateway, "config", None)
-    if source is None or config is None:
-        return ""
-    try:
-        from gateway.session import build_session_key  # type: ignore[import-not-found]
 
-        session_key = build_session_key(source, config)
+    candidate_keys: list[Any] = [
+        extra.get("session_key") if extra else None,
+        getattr(event, "session_key", None),
+        getattr(source, "session_key", None),
+    ]
+    for session_key in candidate_keys:
         if isinstance(session_key, str) and session_key:
-            sid = peek(session_key)
-            if isinstance(sid, str):
-                return sid
-    except Exception:
-        pass
+            try:
+                sid = peek(session_key)
+                if isinstance(sid, str) and sid:
+                    return sid
+            except Exception:
+                pass
     return ""
 
 
@@ -107,7 +120,6 @@ class PromptFlagsPlugin:
         self,
         *,
         event: Any = None,
-        gateway: Any = None,
         session_store: Any = None,
         **_extra: Any,
     ) -> dict[str, Any] | None:
@@ -133,7 +145,7 @@ class PromptFlagsPlugin:
 
             source = _source_from_event(event)
             message_id = str(getattr(event, "message_id", None) or "")
-            session_id = _try_resolve_session_id(event, gateway, session_store)
+            session_id = _try_resolve_session_id(event, session_store, _extra)
 
             self._store.record_pending(
                 source=source,
@@ -197,8 +209,6 @@ class PromptFlagsPlugin:
         turn_id: str = "",
         platform: str = "",
         model: str = "",
-        provider: str = "",
-        base_url: str = "",
         api_mode: str = "",
         api_call_count: int = 1,
         **_extra: Any,
@@ -248,8 +258,6 @@ class PromptFlagsPlugin:
                 override,
                 api_mode=str(api_mode or ""),
                 model=str(model or ""),
-                provider=str(provider or ""),
-                base_url=str(base_url or ""),
             )
             if not changed and not stripped_in_middleware:
                 return None

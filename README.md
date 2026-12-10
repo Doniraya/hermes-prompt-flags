@@ -15,7 +15,7 @@ Flags are recognized **only** as a prefix at the start or a suffix at the end of
 | --- | --- |
 | `--none`, `--minimal`, `--low`, `--medium`, `--high`, `--xhigh`, `--max` | Set reasoning effort for this turn (clamped to the provider's wire vocabulary). |
 | `--effort=<level>` | Explicit key-value form of reasoning effort (`none`..`max`). |
-| `--notools` | Disable tool calling for this turn (removes `tools` and `tool_choice` from the provider request). |
+| `--notools` | Disable tool calling for this turn by setting `tool_choice="none"` (`{"type": "none"}` on Anthropic) while preserving `tools` and the prompt cache. |
 | `--model=<id>` | Override the model for this turn (subject to `allow_model_override` and `allowed_models`). |
 | `--<preset>` | Apply a user-defined preset from `settings.presets` (can combine `reasoning_effort`, `model`, `tools`, `temperature`, `max_tokens`). |
 
@@ -107,9 +107,9 @@ plugins:
 
 Inside `llm_request` middleware, overrides are shaped cleanly for all three Hermes provider wire modes:
 
-- **`chat_completions`** (OpenAI-compatible, custom proxies, OpenRouter, xAI, Ollama): preserves the existing carrier style (`reasoning_effort`, `extra_body.reasoning_effort`, or `extra_body.reasoning.effort`), falling back to `reasoning_effort`, clamped via Hermes' `agent.reasoning_effort.clamp_effort` when available.
-- **`codex_responses`**: updates `reasoning.effort` with Codex wire clamping (`minimal` → `low`, `none` handled cleanly per model tier) and maps preset `max_tokens` to `max_output_tokens`.
-- **`anthropic_messages`**: removes `thinking` and `output_config.effort` on `--none`; maps `minimal..max` to adaptive `thinking` + `output_config.effort` on Claude 4.6+ / Kimi or manual `thinking.budget_tokens` on legacy models.
+- **`chat_completions`** (OpenAI-compatible, custom proxies, OpenRouter, xAI, Ollama): preserves the existing carrier style (`reasoning_effort`, `extra_body.reasoning_effort`, or `extra_body.reasoning.effort`), falling back to `reasoning_effort`, with local effort clamping. When `--notools` is active and `tools` are present, keeps `tools` intact (preserving the prompt cache and preventing providers from auto-reconstructing tools from prior `tool_calls` history) and sets `tool_choice="none"`.
+- **`codex_responses`**: updates `reasoning.effort` with local Codex wire clamping (`minimal` → `low`, `none` handled cleanly per model tier), maps preset `max_tokens` to `max_output_tokens`, and sets `tool_choice="none"` when `--notools` is active with `tools` present.
+- **`anthropic_messages`**: removes `thinking` and `output_config.effort` on `--none`; maps `minimal..max` to adaptive `thinking` + `output_config.effort` on Claude 4.6+ / Kimi or manual `thinking.budget_tokens` on legacy models; sets `tool_choice={"type": "none"}` when `--notools` is active with `tools` present (preserving `tools` and the prompt cache).
 
 ## Disclosure
 
