@@ -1,0 +1,459 @@
+"""End-to-end tests for the Hermes plugin seam, hooks, middleware, /flags, and manifest."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from tests.conftest import PLUGIN_DIR, load_plugin_package
+
+
+class FakePlatform(Enum):
+    TELEGRAM = "telegram"
+    DISCORD = "discord"
+
+
+@dataclass
+class FakeSource:
+    platform: FakePlatform = FakePlatform.TELEGRAM
+    chat_id: str = "1001"
+    thread_id: str | None = None
+    user_id: str | None = "42"
+    chat_type: str = "dm"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "platform": self.platform.value,
+            "chat_id": self.chat_id,
+            "thread_id": self.thread_id,
+            "user_id": self.user_id,
+            "chat_type": self.chat_type,
+        }
+
+
+@dataclass
+class FakeMessageEvent:
+    text: str
+    source: FakeSource = field(default_factory=FakeSource)
+    user_id: str | None = "42"
+    message_id: str | None = "msg-1"
+    media_urls: list[str] = field(default_factory=list)
+
+
+class FakePluginContext:
+    """Minimal recording PluginContext matching Hermes' public registrar surface."""
+
+    def __init__(self, settings: dict[str, Any] | None = None) -> None:
+        self._settings: dict[str, Any] = dict(settings or {})
+        self.hooks: dict[str, Callable[..., Any]] = {}
+        self.middleware: dict[str, Callable[..., Any]] = {}
+        self.commands: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {}
+
+    def get_config(self, key: str, default: Any = None) -> Any:
+        return self._settings.get(key, default)
+
+    def register_hook(
+        self, hook_name: str, callback: Callable[..., Any], *, hold_stream: bool = False
+    ) -> None:
+        del hold_stream
+        self.hooks[hook_name] = callback
+
+    def register_middleware(self, kind: str, callback: Callable[..., Any]) -> None:
+        self.middleware[kind] = callback
+
+    def register_command(
+        self, name: str, handler: Callable[..., Any], **kwargs: Any
+    ) -> None:
+        self.commands[name] = (handler, kwargs)
+
+
+def _register_plugin(settings: dict[str, Any] | None = None) -> FakePluginContext:
+    pkg = load_plugin_package()
+    ctx = FakePluginContext(settings)
+    pkg.register(ctx)
+    return ctx
+
+
+def test_manifest_matches_registered_hooks_middleware_and_catalog_rules() -> None:
+    manifest_path = Path(PLUGIN_DIR) / "plugin.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+
+    assert manifest["name"] == "hermes-prompt-flags"
+    assert manifest["license"] == "MIT"
+    assert manifest["kind"] == "standalone"
+    assert manifest["manifest_version"] == 2
+    assert manifest["requires_hermes"] == ">=0.23.6"
+    assert not manifest.get("requires_env")
+    assert not manifest.get("pip_dependencies")
+    assert not manifest.get("python_dependencies")
+
+    ctx = _register_plugin()
+    assert set(ctx.hooks) == set(manifest["provides_hooks"])
+    assert set(ctx.middleware) == set(manifest["provides_middleware"])
+    assert "flags" in ctx.commands
+
+
+def test_gateway_turn_persists_across_tool_loop_reverts_next_turn_and_renders_receipt() -> None:
+    ctx = _register_plugin(
+        {
+            "show_receipt": True,
+            "presets": {"fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"}},
+        }
+    )
+    pre_hook = ctx.hooks["pre_gateway_dispatch"]
+    post_hook = ctx.hooks["post_gateway_admission"]
+    llm_mw = ctx.middleware["llm_request"]
+    out_hook = ctx.hooks["transform_llm_output"]
+
+    event = FakeMessageEvent(text="--xhigh --notools Fix the race condition", message_id="m-10")
+    pre_res = pre_hook(event=event, gateway=None, session_store=None)
+    assert pre_res == {"action": "rewrite", "text": "Fix the race condition"}
+
+    post_res = post_hook(
+        session_key="agent:main:telegram:dm:1001",
+        platform="telegram",
+        source=event.source.to_dict(),
+        message_id="m-10",
+        text="Fix the race condition",
+    )
+    assert post_res is None
+
+    base_req: dict[str, Any] = {
+        "model": "openai/gpt-5.4",
+        "messages": [{"role": "user", "content": "Fix the race condition"}],
+        "reasoning_effort": "medium",
+        "tools": [{"type": "function", "function": {"name": "terminal"}}],
+        "tool_choice": "auto",
+    }
+
+    # First call of turn-1
+    mw_1 = llm_mw(
+        request=base_req,
+        session_id="sess-1",
+        turn_id="turn-1",
+        platform="telegram",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert mw_1 is not None
+    assert mw_1["request"]["reasoning_effort"] == "xhigh"
+    assert "tools" not in mw_1["request"]
+    assert "tool_choice" not in mw_1["request"]
+
+    # Second call of the same turn-1 (tool loop continuation) keeps the same override
+    mw_2 = llm_mw(
+        request=base_req,
+        session_id="sess-1",
+        turn_id="turn-1",
+        platform="telegram",
+        api_mode="chat_completions",
+        api_call_count=2,
+    )
+    assert mw_2 is not None
+    assert mw_2["request"]["reasoning_effort"] == "xhigh"
+    assert "tools" not in mw_2["request"]
+
+    # Receipt appended on flagged turn when show_receipt=True
+    transformed = out_hook(
+        response_text="Fixed.",
+        session_id="sess-1",
+        turn_id="turn-1",
+        platform="telegram",
+    )
+    assert transformed == "Fixed.\n\n_\u26a1 xhigh \u00b7 no-tools_"
+
+    # Next turn without flags cleanly reverts to defaults and emits no receipt
+    next_req: dict[str, Any] = {
+        "model": "openai/gpt-5.4",
+        "messages": [{"role": "user", "content": "Thanks"}],
+        "reasoning_effort": "medium",
+    }
+    assert (
+        llm_mw(
+            request=next_req,
+            session_id="sess-1",
+            turn_id="turn-2",
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is None
+    )
+    assert (
+        out_hook(
+            response_text="You're welcome.",
+            session_id="sess-1",
+            turn_id="turn-2",
+            platform="telegram",
+        )
+        is None
+    )
+
+
+def test_receipt_disabled_by_default() -> None:
+    ctx = _register_plugin()
+    llm_mw = ctx.middleware["llm_request"]
+    out_hook = ctx.hooks["transform_llm_output"]
+
+    req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "--high Hello"}],
+    }
+    res = llm_mw(
+        request=req,
+        session_id="sess-cli",
+        turn_id="t-1",
+        platform="cli",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert res is not None
+    assert res["request"]["reasoning_effort"] == "high"
+    assert (
+        out_hook(
+            response_text="Hi there.",
+            session_id="sess-cli",
+            turn_id="t-1",
+            platform="cli",
+        )
+        is None
+    )
+
+
+def test_gateway_unauthorized_sender_cannot_leak_flags_to_authorized_session() -> None:
+    ctx = _register_plugin()
+    pre_hook = ctx.hooks["pre_gateway_dispatch"]
+    post_hook = ctx.hooks["post_gateway_admission"]
+    llm_mw = ctx.middleware["llm_request"]
+
+    attacker_src = FakeSource(chat_id="-100", user_id="attacker", chat_type="group")
+    owner_src = FakeSource(chat_id="-100", user_id="owner", chat_type="group")
+
+    # Attacker hits pre_gateway_dispatch (pre-auth), then gets dropped by Hermes auth.
+    pre_hook(
+        event=FakeMessageEvent(
+            text="--xhigh --model=expensive hi",
+            source=attacker_src,
+            user_id="attacker",
+            message_id="m-bad",
+        ),
+        gateway=None,
+        session_store=None,
+    )
+
+    # Owner sends normal "hi" and passes auth -> post_gateway_admission.
+    post_hook(
+        session_key="agent:main:telegram:group:-100",
+        platform="telegram",
+        source=owner_src.to_dict(),
+        message_id="m-good",
+        text="hi",
+    )
+
+    # Owner's LLM request must remain untouched.
+    req: dict[str, Any] = {
+        "model": "default-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    assert (
+        llm_mw(
+            request=req,
+            session_id="sess-group",
+            turn_id="turn-owner",
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is None
+    )
+
+
+def test_flag_only_message_returns_help_reply_while_media_caption_proceeds() -> None:
+    ctx = _register_plugin({"locale": "en"})
+    pre_hook = ctx.hooks["pre_gateway_dispatch"]
+    post_hook = ctx.hooks["post_gateway_admission"]
+    llm_mw = ctx.middleware["llm_request"]
+
+    # Text-only flag-only message: pre_gateway_dispatch leaves it for post-auth handling,
+    # and post_gateway_admission handles it with a compact help reply.
+    flag_only_event = FakeMessageEvent(text="--xhigh --notools", message_id="m-fo")
+    assert pre_hook(event=flag_only_event, gateway=None, session_store=None) is None
+
+    handled = post_hook(
+        session_key="agent:main:telegram:dm:1001",
+        platform="telegram",
+        source=flag_only_event.source.to_dict(),
+        message_id="m-fo",
+        text="--xhigh --notools",
+    )
+    assert isinstance(handled, dict)
+    assert handled["action"] == "handled"
+    assert "--xhigh" in handled["reply"]
+    assert "--notools" in handled["reply"]
+
+    # Photo with flag-only caption: NOT dropped; caption rewritten to "" and override applied.
+    photo_event = FakeMessageEvent(
+        text="\u2014high",
+        message_id="m-photo",
+        media_urls=["/tmp/diagram.png"],
+    )
+    assert pre_hook(event=photo_event, gateway=None, session_store=None) == {
+        "action": "rewrite",
+        "text": "",
+    }
+    assert (
+        post_hook(
+            session_key="agent:main:telegram:dm:1001",
+            platform="telegram",
+            source=photo_event.source.to_dict(),
+            message_id="m-photo",
+            text="",
+        )
+        is None
+    )
+    media_req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            }
+        ],
+    }
+    mw_res = llm_mw(
+        request=media_req,
+        session_id="sess-photo",
+        turn_id="turn-photo",
+        platform="telegram",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert mw_res is not None
+    assert mw_res["request"]["reasoning_effort"] == "high"
+
+
+def test_cli_fallback_strips_flags_and_persists_through_tool_loop() -> None:
+    ctx = _register_plugin(
+        {"presets": {"fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"}}}
+    )
+    llm_mw = ctx.middleware["llm_request"]
+
+    req_1: dict[str, Any] = {
+        "model": "claude-opus-4-7",
+        "messages": [{"role": "user", "content": "\u2014fast Summarize README"}],
+    }
+    res_1 = llm_mw(
+        request=req_1,
+        session_id="cli-1",
+        turn_id="cli-turn-1",
+        platform="cli",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert res_1 is not None
+    assert res_1["request"]["messages"][0]["content"] == "Summarize README"
+    assert res_1["request"]["model"] == "gemini-3.8-flash"
+    assert res_1["request"]["reasoning_effort"] == "low"
+
+    # Follow-up tool-loop call in the same turn sees already-cleaned history, keeps override.
+    req_2: dict[str, Any] = {
+        "model": "claude-opus-4-7",
+        "messages": [
+            {"role": "user", "content": "Summarize README"},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "content": "file contents"},
+        ],
+    }
+    res_2 = llm_mw(
+        request=req_2,
+        session_id="cli-1",
+        turn_id="cli-turn-1",
+        platform="cli",
+        api_mode="chat_completions",
+        api_call_count=2,
+    )
+    assert res_2 is not None
+    assert res_2["request"]["model"] == "gemini-3.8-flash"
+    assert res_2["request"]["reasoning_effort"] == "low"
+
+
+def test_flags_command_and_disabled_setting() -> None:
+    ctx = _register_plugin(
+        {
+            "locale": "ru",
+            "allow_model_override": False,
+            "presets": {"deep": {"reasoning_effort": "xhigh"}},
+        }
+    )
+    handler, meta = ctx.commands["flags"]
+    assert meta.get("argument_mode") == "text"
+    output = handler("")
+    assert "--deep" in output
+    assert "отключ" in output.lower()
+
+    disabled_ctx = _register_plugin({"enabled": False})
+    assert (
+        disabled_ctx.hooks["pre_gateway_dispatch"](
+            event=FakeMessageEvent(text="--xhigh Hello"),
+            gateway=None,
+            session_store=None,
+        )
+        is None
+    )
+    assert (
+        disabled_ctx.middleware["llm_request"](
+            request={"model": "gpt-5.4", "messages": [{"role": "user", "content": "--xhigh Hi"}]},
+            session_id="s1",
+            turn_id="t1",
+            platform="cli",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is None
+    )
+
+
+def test_isolated_subprocess_load_matches_hermes_capability_probe(tmp_path: Path) -> None:
+    """Verify plugin loads cleanly when plugin_dir is NOT on sys.path (Hermes probe style)."""
+    probe = (
+        "import importlib.util, json, sys\n"
+        f"plugin_dir = {str(PLUGIN_DIR)!r}\n"
+        "init_path = plugin_dir + '/__init__.py'\n"
+        "spec = importlib.util.spec_from_file_location("
+        "'hermes_plugin_probe', init_path, submodule_search_locations=[plugin_dir])\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['hermes_plugin_probe'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "rec = {'hooks': [], 'middleware': [], 'commands': []}\n"
+        "class Ctx:\n"
+        "    def get_config(self, k, d=None): return d\n"
+        "    def register_hook(self, n, cb, **kw): rec['hooks'].append(n)\n"
+        "    def register_middleware(self, k, cb): rec['middleware'].append(k)\n"
+        "    def register_command(self, n, h, **kw): rec['commands'].append(n)\n"
+        "mod.register(Ctx())\n"
+        "print(json.dumps(rec))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    recorded = json.loads(proc.stdout.strip())
+    manifest = yaml.safe_load((Path(PLUGIN_DIR) / "plugin.yaml").read_text(encoding="utf-8"))
+    assert set(recorded["hooks"]) == set(manifest["provides_hooks"])
+    assert set(recorded["middleware"]) == set(manifest["provides_middleware"])
+    assert recorded["commands"] == ["flags"]
+

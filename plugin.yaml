@@ -1,0 +1,51 @@
+name: hermes-prompt-flags
+version: "0.1.0"
+description: "Per-message CLI-style flags (--xhigh, --notools, --model=..., and custom presets) to override reasoning effort, tools, or model for a single turn."
+author: "Doniraya"
+license: MIT
+homepage: "https://github.com/Doniraya/hermes-prompt-flags"
+kind: standalone
+manifest_version: 2
+requires_hermes: ">=0.23.6"
+tags:
+  - reasoning
+  - effort
+  - flags
+  - presets
+  - gateway
+  - middleware
+provides_hooks:
+  - pre_gateway_dispatch
+  - post_gateway_admission
+  - transform_llm_output
+provides_middleware:
+  - llm_request
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    description: "Master switch. Set to false to disable all prompt flag parsing and request rewriting."
+  allow_model_override:
+    type: bool
+    default: true
+    description: "Allow ad-hoc --model=<id> flags in messages. When false, ad-hoc --model flags are ignored while admin-configured presets, reasoning flags, and --notools keep working."
+  allowed_models:
+    type: list
+    default: []
+    description: "Optional allowlist of model IDs accepted by ad-hoc --model=<id>. Empty list allows any model when allow_model_override is true."
+  presets:
+    type: dict
+    default: {}
+    description: "Named shortcut flags mapping preset name to overrides (reasoning_effort, model, tools, temperature, max_tokens), e.g. {fast: {model: gemini-3.8-flash, reasoning_effort: low}}."
+  show_receipt:
+    type: bool
+    default: false
+    description: "Append a compact one-line receipt (e.g. _⚡ xhigh · no-tools_) to assistant replies on turns where prompt flags were applied."
+  locale:
+    type: str
+    default: en
+    description: "UI language for /flags help and feedback messages: 'en' (default) or 'ru'."
+  pending_ttl_seconds:
+    type: float
+    default: 120.0
+    description: "Maximum age in seconds for pending gateway overrides waiting to bind to an LLM turn."
