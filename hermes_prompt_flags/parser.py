@@ -271,8 +271,7 @@ def strip_flags_from_last_user_message(
 
     if isinstance(content, list):
         has_media = any(
-            isinstance(part, dict)
-            and str(part.get("type") or "") not in ("", *_TEXT_PART_TYPES)
+            isinstance(part, dict) and str(part.get("type") or "") not in ("", *_TEXT_PART_TYPES)
             for part in content
         )
         target_part_idx: int | None = None

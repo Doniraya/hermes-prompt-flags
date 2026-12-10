@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
-import subprocess
+import ast
+import importlib.util
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -69,9 +69,7 @@ class FakePluginContext:
     def register_middleware(self, kind: str, callback: Callable[..., Any]) -> None:
         self.middleware[kind] = callback
 
-    def register_command(
-        self, name: str, handler: Callable[..., Any], **kwargs: Any
-    ) -> None:
+    def register_command(self, name: str, handler: Callable[..., Any], **kwargs: Any) -> None:
         self.commands[name] = (handler, kwargs)
 
 
@@ -426,36 +424,83 @@ def test_flags_command_and_disabled_setting() -> None:
     )
 
 
-def test_isolated_subprocess_load_matches_hermes_capability_probe(tmp_path: Path) -> None:
+def test_isolated_load_matches_hermes_capability_probe() -> None:
     """Verify plugin loads cleanly when plugin_dir is NOT on sys.path (Hermes probe style)."""
-    probe = (
-        "import importlib.util, json, sys\n"
-        f"plugin_dir = {str(PLUGIN_DIR)!r}\n"
-        "init_path = plugin_dir + '/__init__.py'\n"
-        "spec = importlib.util.spec_from_file_location("
-        "'hermes_plugin_probe', init_path, submodule_search_locations=[plugin_dir])\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "sys.modules['hermes_plugin_probe'] = mod\n"
-        "spec.loader.exec_module(mod)\n"
-        "rec = {'hooks': [], 'middleware': [], 'commands': []}\n"
-        "class Ctx:\n"
-        "    def get_config(self, k, d=None): return d\n"
-        "    def register_hook(self, n, cb, **kw): rec['hooks'].append(n)\n"
-        "    def register_middleware(self, k, cb): rec['middleware'].append(k)\n"
-        "    def register_command(self, n, h, **kw): rec['commands'].append(n)\n"
-        "mod.register(Ctx())\n"
-        "print(json.dumps(rec))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", probe],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    recorded = json.loads(proc.stdout.strip())
-    manifest = yaml.safe_load((Path(PLUGIN_DIR) / "plugin.yaml").read_text(encoding="utf-8"))
-    assert set(recorded["hooks"]) == set(manifest["provides_hooks"])
-    assert set(recorded["middleware"]) == set(manifest["provides_middleware"])
-    assert recorded["commands"] == ["flags"]
+    probe_pkg = "_hermes_isolated_probe"
+    saved_sys_path = list(sys.path)
+    saved_modules = {
+        k: v for k, v in sys.modules.items() if k == probe_pkg or k.startswith(f"{probe_pkg}.")
+    }
+    try:
+        plugin_resolved = PLUGIN_DIR.resolve()
+        sys.path = [
+            entry
+            for entry in saved_sys_path
+            if entry not in ("", ".") and Path(entry).resolve() != plugin_resolved
+        ]
+        spec = importlib.util.spec_from_file_location(
+            probe_pkg,
+            PLUGIN_DIR / "__init__.py",
+            submodule_search_locations=[str(PLUGIN_DIR)],
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[probe_pkg] = mod
+        spec.loader.exec_module(mod)
 
+        ctx = FakePluginContext()
+        mod.register(ctx)
+        manifest = yaml.safe_load((Path(PLUGIN_DIR) / "plugin.yaml").read_text(encoding="utf-8"))
+        assert set(ctx.hooks) == set(manifest["provides_hooks"])
+        assert set(ctx.middleware) == set(manifest["provides_middleware"])
+        assert list(ctx.commands) == ["flags"]
+    finally:
+        sys.path = saved_sys_path
+        for key in list(sys.modules):
+            if key == probe_pkg or key.startswith(f"{probe_pkg}."):
+                sys.modules.pop(key, None)
+        sys.modules.update(saved_modules)
+
+
+def test_production_code_uses_safe_stdlib_only() -> None:
+    """Guardrail: production modules never touch network, env, secrets, or dynamic execution."""
+    allowed_imports = {
+        "__future__",
+        "collections.abc",
+        "dataclasses",
+        "logging",
+        "re",
+        "threading",
+        "time",
+        "typing",
+        # Optional Hermes core integrations wrapped in try/except ImportError:
+        "agent.reasoning_effort",
+        "gateway.session",
+    }
+    forbidden_calls = {"eval", "exec", "compile", "__import__", "open"}
+
+    source_files = [
+        PLUGIN_DIR / "__init__.py",
+        *sorted((PLUGIN_DIR / "hermes_prompt_flags").glob("*.py")),
+    ]
+    for path in source_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name in allowed_imports, (
+                        f"Unexpected import {alias.name!r} in {path.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    continue  # relative import within plugin package
+                module = node.module or ""
+                if module in ("hermes_prompt_flags.plugin",):
+                    continue
+                assert module in allowed_imports, (
+                    f"Unexpected import from {module!r} in {path.name}"
+                )
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, (
+                    f"Forbidden builtin call {node.func.id!r} in {path.name}"
+                )

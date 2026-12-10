@@ -55,9 +55,7 @@ class TurnOverride:
             ),
             model=other.model if other.model is not None else self.model,
             tools=other.tools if other.tools is not None else self.tools,
-            temperature=(
-                other.temperature if other.temperature is not None else self.temperature
-            ),
+            temperature=(other.temperature if other.temperature is not None else self.temperature),
             max_tokens=other.max_tokens if other.max_tokens is not None else self.max_tokens,
         )
 

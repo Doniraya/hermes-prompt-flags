@@ -305,9 +305,7 @@ def apply_override_to_request(
         key = "max_output_tokens" if "max_output_tokens" in updated else "max_tokens"
         updated[key] = override.max_tokens
     if override.reasoning_effort is not None:
-        _apply_chat_effort(
-            updated, override.reasoning_effort, effective_model, provider, base_url
-        )
+        _apply_chat_effort(updated, override.reasoning_effort, effective_model, provider, base_url)
     if override.temperature is not None:
         updated["temperature"] = override.temperature
     return updated, True

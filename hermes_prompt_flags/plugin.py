@@ -226,9 +226,7 @@ class PromptFlagsPlugin:
                     has_media=has_media,
                 )
                 if override is None:
-                    working_request, parsed = strip_flags_from_last_user_message(
-                        request, settings
-                    )
+                    working_request, parsed = strip_flags_from_last_user_message(request, settings)
                     if parsed is not None and not parsed.override.is_empty:
                         override = parsed.override
                         stripped_in_middleware = True
