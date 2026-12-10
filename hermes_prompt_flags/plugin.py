@@ -272,6 +272,41 @@ class PromptFlagsPlugin:
             logger.debug("hermes-prompt-flags: llm_request middleware failed", exc_info=True)
             return None
 
+    def on_pre_tool_call(
+        self,
+        *,
+        tool_name: str = "",
+        session_id: str = "",
+        turn_id: str = "",
+        **_extra: Any,
+    ) -> dict[str, str] | None:
+        """Defense-in-depth: block tool calls on --notools turns if a proxy ignores tool_choice."""
+        try:
+            settings = self._load_settings()
+            if not settings.enabled:
+                return None
+
+            sid = str(session_id or "")
+            tid = str(turn_id or "")
+            if not tid:
+                return None
+
+            override = self._store.get_active_turn(sid, tid)
+            if override is None or override.tools is not False:
+                return None
+
+            name = str(tool_name or "")
+            return {
+                "action": "block",
+                "message": (
+                    f"Tool '{name}' is disabled for this turn (--notools). "
+                    "Answer the user directly without calling tools."
+                ),
+            }
+        except Exception:
+            logger.debug("hermes-prompt-flags: pre_tool_call failed", exc_info=True)
+            return None
+
     def on_transform_llm_output(
         self,
         *,
@@ -314,6 +349,7 @@ def register(ctx: Any) -> None:
     plugin = PromptFlagsPlugin(ctx)
     ctx.register_hook("pre_gateway_dispatch", plugin.on_pre_gateway_dispatch)
     ctx.register_hook("post_gateway_admission", plugin.on_post_gateway_admission)
+    ctx.register_hook("pre_tool_call", plugin.on_pre_tool_call)
     ctx.register_hook("transform_llm_output", plugin.on_transform_llm_output)
     ctx.register_middleware("llm_request", plugin.on_llm_request)
     ctx.register_command(

@@ -60,6 +60,9 @@ class FakePluginContext:
     def get_config(self, key: str, default: Any = None) -> Any:
         return self._settings.get(key, default)
 
+    def set_config(self, key: str, value: Any) -> None:
+        self._settings[key] = value
+
     def register_hook(
         self, hook_name: str, callback: Callable[..., Any], *, hold_stream: bool = False
     ) -> None:
@@ -95,6 +98,7 @@ def test_manifest_matches_registered_hooks_middleware_and_catalog_rules() -> Non
 
     ctx = _register_plugin()
     assert set(ctx.hooks) == set(manifest["provides_hooks"])
+    assert "pre_tool_call" in ctx.hooks
     assert set(ctx.middleware) == set(manifest["provides_middleware"])
     assert "flags" in ctx.commands
 
@@ -517,6 +521,105 @@ def test_gateway_resolves_session_id_via_session_store_without_core_imports() ->
     )
     assert res is not None
     assert res["request"]["reasoning_effort"] == "high"
+
+
+def test_pre_tool_call_blocks_tools_only_on_notools_turn_and_fails_open() -> None:
+    settings: dict[str, Any] = {
+        "enabled": True,
+        "presets": {
+            "chat": {"reasoning_effort": "low", "tools": False},
+            "tools_on": {"reasoning_effort": "low", "tools": True},
+        },
+    }
+    ctx = _register_plugin(settings)
+    llm_mw = ctx.middleware["llm_request"]
+    pre_tool = ctx.hooks["pre_tool_call"]
+
+    # 1) Active turn with --notools (direct flag) and --chat (preset with tools=False)
+    for tid, content in (
+        ("turn-notools", "--notools Summarize this"),
+        ("turn-chat", "--chat Summarize this"),
+    ):
+        req: dict[str, Any] = {
+            "model": "gemini-3.8-flash",
+            "messages": [{"role": "user", "content": content}],
+            "tools": [{"type": "function", "function": {"name": "terminal"}}],
+            "tool_choice": "auto",
+        }
+        mw_res = llm_mw(
+            request=req,
+            session_id="sess-1",
+            turn_id=tid,
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        assert mw_res is not None
+        assert mw_res["request"]["tool_choice"] == "none"
+
+        blocked = pre_tool(
+            tool_name="terminal",
+            args={"command": "ls"},
+            task_id="task-1",
+            session_id="sess-1",
+            tool_call_id="call-1",
+            turn_id=tid,
+            api_request_id="req-1",
+            middleware_trace=[],
+            conversation_id="conv-1",
+        )
+        assert blocked == {
+            "action": "block",
+            "message": (
+                "Tool 'terminal' is disabled for this turn (--notools). "
+                "Answer the user directly without calling tools."
+            ),
+        }
+
+    # 2) Missing turn_id or different session/turn fails open (returns None)
+    assert pre_tool(tool_name="terminal", session_id="sess-1", turn_id="") is None
+    assert pre_tool(tool_name="terminal", session_id="sess-1", turn_id="turn-next") is None
+    assert pre_tool(tool_name="terminal", session_id="sess-other", turn_id="turn-notools") is None
+
+    # 3) Active turn with tools=None (e.g. --xhigh only) allows tools
+    effort_req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "--xhigh Debug this"}],
+    }
+    assert (
+        llm_mw(
+            request=effort_req,
+            session_id="sess-1",
+            turn_id="turn-effort",
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is not None
+    )
+    assert pre_tool(tool_name="terminal", session_id="sess-1", turn_id="turn-effort") is None
+
+    # 4) Active turn with tools=True allows tools
+    tools_on_req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "--tools_on Run check"}],
+    }
+    assert (
+        llm_mw(
+            request=tools_on_req,
+            session_id="sess-1",
+            turn_id="turn-tools-on",
+            platform="telegram",
+            api_mode="chat_completions",
+            api_call_count=1,
+        )
+        is not None
+    )
+    assert pre_tool(tool_name="terminal", session_id="sess-1", turn_id="turn-tools-on") is None
+
+    # 5) Disabled plugin (enabled=False) never blocks even on an active --notools turn
+    ctx.set_config("enabled", False)
+    assert pre_tool(tool_name="terminal", session_id="sess-1", turn_id="turn-notools") is None
 
 
 def test_production_code_uses_safe_stdlib_only() -> None:

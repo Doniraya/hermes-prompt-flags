@@ -3,7 +3,7 @@
 Per-message CLI-style prompt flags (`--xhigh`, `--notools`, `--model=<id>`, and custom presets) for [Hermes Agent](https://github.com/NousResearch/hermes-agent) to override reasoning effort, tools, or model for a single turn.
 
 - **Pure Python stdlib** — zero pip dependencies, zero network calls, zero telemetry, zero secret access.
-- **100% public Hermes Plugin API** — no core patches or private `GatewayRunner` hacks (`pre_gateway_dispatch`, `post_gateway_admission`, `llm_request` middleware, `transform_llm_output`, `/flags` command).
+- **100% public Hermes Plugin API** — no core patches or private `GatewayRunner` hacks (`pre_gateway_dispatch`, `post_gateway_admission`, `pre_tool_call`, `llm_request` middleware, `transform_llm_output`, `/flags` command).
 - **One-shot per turn** — overrides persist across every step of a multi-step tool-calling loop (`turn_id`), then automatically revert to your profile defaults on the next message.
 - **Mobile & media friendly** — normalizes iOS/Android auto-converted em-dashes (`—xhigh`) and en-dashes (`–fast`), and parses Telegram/gateway photo and document captions.
 
@@ -15,7 +15,7 @@ Flags are recognized **only** as a prefix at the start or a suffix at the end of
 | --- | --- |
 | `--none`, `--minimal`, `--low`, `--medium`, `--high`, `--xhigh`, `--max` | Set reasoning effort for this turn (clamped to the provider's wire vocabulary). |
 | `--effort=<level>` | Explicit key-value form of reasoning effort (`none`..`max`). |
-| `--notools` | Disable tool calling for this turn by setting `tool_choice="none"` (`{"type": "none"}` on Anthropic) while preserving `tools` and the prompt cache. |
+| `--notools` | Disable tool calling for this turn by setting `tool_choice="none"` (`{"type": "none"}` on Anthropic) while preserving `tools` and the prompt cache, backed by a `pre_tool_call` defense-in-depth block if a proxy ignores `tool_choice`. |
 | `--model=<id>` | Override the model for this turn (subject to `allow_model_override` and `allowed_models`). |
 | `--<preset>` | Apply a user-defined preset from `settings.presets` (can combine `reasoning_effort`, `model`, `tools`, `temperature`, `max_tokens`). |
 

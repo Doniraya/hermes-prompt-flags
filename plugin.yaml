@@ -17,6 +17,7 @@ tags:
 provides_hooks:
   - pre_gateway_dispatch
   - post_gateway_admission
+  - pre_tool_call
   - transform_llm_output
 provides_middleware:
   - llm_request
