@@ -1,28 +1,14 @@
-"""Tests for provider wire-shaping and fallback user-message stripping seam (Q5, Q7, Q10)."""
+"""Tests for provider wire-shaping and fallback user-message stripping seams (Q5, Q7, Q10)."""
 
 from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
 
-from hermes_prompt_flags.models import PluginSettings, TurnOverride
-from hermes_prompt_flags.wire import (
-    apply_override_to_request,
-    strip_flags_from_last_user_message,
-)
-
-
-def _settings(**overrides: object) -> PluginSettings:
-    raw: dict[str, object] = {
-        "enabled": True,
-        "allow_model_override": True,
-        "allowed_models": [],
-        "presets": {
-            "fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"},
-        },
-    }
-    raw.update(overrides)
-    return PluginSettings.from_config(raw.get)
+from hermes_prompt_flags.models import TurnOverride
+from hermes_prompt_flags.parser import strip_flags_from_last_user_message
+from hermes_prompt_flags.wire import apply_override_to_request
+from tests.conftest import make_settings
 
 
 def test_chat_completions_preserves_existing_effort_carrier_style() -> None:
@@ -125,7 +111,7 @@ def test_codex_responses_shapes_reasoning_and_clamps_wire_levels() -> None:
     assert out_astra["reasoning"]["effort"] == "low"
 
 
-def test_anthropic_messages_handles_none_adaptive_and_legacy_manual_thinking() -> None:
+def test_anthropic_messages_handles_none_adaptive_legacy_and_model_switches() -> None:
     req_adaptive: dict[str, Any] = {
         "model": "claude-opus-4-7",
         "messages": [{"role": "user", "content": "Hi"}],
@@ -155,18 +141,31 @@ def test_anthropic_messages_handles_none_adaptive_and_legacy_manual_thinking() -
     )
     assert out_46["output_config"] == {"effort": "max"}
 
-    # Legacy Claude 4.5 uses manual thinking budget_tokens
+    # Switching from adaptive Claude 4.7 to legacy Claude 4.5 uses manual budget_tokens
+    out_to_legacy, _ = apply_override_to_request(
+        req_adaptive,
+        TurnOverride(model="claude-sonnet-4-5", reasoning_effort="high"),
+        api_mode="anthropic_messages",
+    )
+    assert out_to_legacy["thinking"] == {"type": "enabled", "budget_tokens": 16000}
+    assert "output_config" not in out_to_legacy
+    assert out_to_legacy["max_tokens"] >= 16000 + 4096
+    assert out_to_legacy["temperature"] == 1
+
+    # Switching from legacy Claude 4.5 to adaptive Claude 4.7 uses adaptive thinking
     req_legacy: dict[str, Any] = {
         "model": "claude-sonnet-4-5",
         "messages": [{"role": "user", "content": "Hi"}],
-        "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 8000},
+        "max_tokens": 16000,
     }
-    out_legacy, _ = apply_override_to_request(
-        req_legacy, TurnOverride(reasoning_effort="high"), api_mode="anthropic_messages"
+    out_to_adaptive, _ = apply_override_to_request(
+        req_legacy,
+        TurnOverride(model="claude-opus-4-7", reasoning_effort="xhigh"),
+        api_mode="anthropic_messages",
     )
-    assert out_legacy["thinking"] == {"type": "enabled", "budget_tokens": 16000}
-    assert out_legacy["max_tokens"] >= 16000 + 4096
-    assert out_legacy["temperature"] == 1
+    assert out_to_adaptive["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert out_to_adaptive["output_config"] == {"effort": "xhigh"}
 
 
 def test_notools_removes_both_tools_and_tool_choice_and_model_overrides_target() -> None:
@@ -190,7 +189,7 @@ def test_notools_removes_both_tools_and_tool_choice_and_model_overrides_target()
 
 
 def test_fallback_strips_flags_from_last_user_message_safely() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     # Plain string user message in chat_completions
     req: dict[str, Any] = {
@@ -205,7 +204,6 @@ def test_fallback_strips_flags_from_last_user_message_safely() -> None:
     assert parsed.override.reasoning_effort == "xhigh"
     assert parsed.override.tools is False
     assert updated["messages"][-1]["content"] == "Current question"
-    # Earlier user messages are never touched
     assert updated["messages"][0]["content"] == "--low older turn"
 
     # Flag-only text-only message passes through safely without creating an empty user message

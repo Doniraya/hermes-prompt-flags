@@ -1,4 +1,4 @@
-"""Shared test loader mirroring how Hermes imports standalone plugins."""
+"""Shared test helpers mirroring how Hermes imports standalone plugins."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+
+from hermes_prompt_flags.models import PluginSettings
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 PACKAGE_NAME = "_hermes_plugin_hermes_prompt_flags"
@@ -36,24 +38,19 @@ def load_plugin_package() -> ModuleType:
     return module
 
 
-def load_submodule(name: str) -> ModuleType:
-    """Import a submodule from the loaded plugin package."""
-    load_plugin_package()
-    full_name = f"{PACKAGE_NAME}.{name}"
-    existing = sys.modules.get(full_name)
-    if existing is not None:
-        return existing
-
-    file_path = PLUGIN_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(full_name, file_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Could not create import spec for {file_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[full_name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        sys.modules.pop(full_name, None)
-        raise
-    return module
+def make_settings(**overrides: object) -> PluginSettings:
+    """Build PluginSettings with sensible test presets and caller overrides."""
+    raw: dict[str, object] = {
+        "enabled": True,
+        "allow_model_override": True,
+        "allowed_models": [],
+        "presets": {
+            "fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"},
+            "deep": {"reasoning_effort": "xhigh", "temperature": 0.2},
+            "chat": {"reasoning_effort": "low", "tools": False, "max_tokens": 1024},
+        },
+        "show_receipt": False,
+        "locale": "en",
+    }
+    raw.update(overrides)
+    return PluginSettings.from_config(raw.get)

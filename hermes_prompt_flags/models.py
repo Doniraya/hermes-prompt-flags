@@ -67,21 +67,7 @@ class Preset:
     """Named user-configured shortcut expanding into a TurnOverride."""
 
     name: str
-    reasoning_effort: str | None = None
-    model: str | None = None
-    tools: bool | None = None
-    temperature: float | None = None
-    max_tokens: int | None = None
-
-    def to_override(self) -> TurnOverride:
-        """Convert this preset into a TurnOverride."""
-        return TurnOverride(
-            reasoning_effort=self.reasoning_effort,
-            model=self.model,
-            tools=self.tools,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
+    override: TurnOverride
 
 
 @dataclass(frozen=True)
@@ -91,6 +77,7 @@ class ParseResult:
     cleaned_text: str
     override: TurnOverride
     matched_flags: tuple[str, ...] = ()
+    ignored_flags: tuple[str, ...] = ()
     flag_only: bool = False
 
 
@@ -172,16 +159,15 @@ def _parse_presets(raw_presets: Any) -> dict[str, Preset]:
         if max_tokens is not None and max_tokens <= 0:
             max_tokens = None
 
-        preset = Preset(
-            name=name,
+        override = TurnOverride(
             reasoning_effort=effort,
             model=model,
             tools=tools,
             temperature=temperature,
             max_tokens=max_tokens,
         )
-        if not preset.to_override().is_empty:
-            parsed[name] = preset
+        if not override.is_empty:
+            parsed[name] = Preset(name=name, override=override)
     return parsed
 
 

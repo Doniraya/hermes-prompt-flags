@@ -34,7 +34,21 @@ class _PendingEntry:
     session_id: str
     expires_at: float
     admitted: bool = False
-    session_key: str = ""
+
+
+def _cap_dict(mapping: dict[tuple[str, str], TurnOverride], limit: int) -> None:
+    if len(mapping) > limit:
+        excess = len(mapping) - limit
+        for key in list(mapping)[:excess]:
+            mapping.pop(key, None)
+
+
+def _text_matches_entry(entry: _PendingEntry, norm_text: str, has_media: bool) -> bool:
+    if entry.cleaned_text:
+        return bool(norm_text) and (
+            entry.cleaned_text == norm_text or entry.cleaned_text in norm_text
+        )
+    return entry.has_media and (has_media or not norm_text)
 
 
 class TurnOverrideStore:
@@ -51,14 +65,8 @@ class TurnOverrideStore:
         self._pending = [entry for entry in self._pending if entry.expires_at > now]
         if len(self._pending) > _MAX_PENDING:
             self._pending = self._pending[-_MAX_PENDING:]
-        if len(self._active_turns) > _MAX_ACTIVE_TURNS:
-            excess = len(self._active_turns) - _MAX_ACTIVE_TURNS
-            for key in list(self._active_turns)[:excess]:
-                self._active_turns.pop(key, None)
-        if len(self._receipts) > _MAX_RECEIPTS:
-            excess = len(self._receipts) - _MAX_RECEIPTS
-            for key in list(self._receipts)[:excess]:
-                self._receipts.pop(key, None)
+        _cap_dict(self._active_turns, _MAX_ACTIVE_TURNS)
+        _cap_dict(self._receipts, _MAX_RECEIPTS)
 
     def record_pending(
         self,
@@ -86,7 +94,6 @@ class TurnOverrideStore:
         )
         with self._lock:
             self._prune_locked(now)
-            # Replace an older unadmitted entry with the same source and message_id if retried.
             if message_id:
                 self._pending = [
                     existing
@@ -99,7 +106,6 @@ class TurnOverrideStore:
         self,
         *,
         source: SourceIdentity,
-        session_key: str,
         message_id: str,
         text: str,
     ) -> bool:
@@ -108,18 +114,24 @@ class TurnOverrideStore:
         norm_text = text.strip()
         with self._lock:
             self._prune_locked(now)
-            # Priority 1: exact source + non-empty message_id match.
+            # Priority 1: non-empty message_id on the same channel/sender.
+            # Shared observed-group sources may omit user_id in source.to_dict(), in which
+            # case (platform, chat_id, thread_id) + exact message_id still uniquely identifies
+            # the admitted message.
             if message_id:
                 for entry in reversed(self._pending):
-                    if (
-                        not entry.admitted
-                        and entry.source == source
-                        and entry.message_id == message_id
-                    ):
+                    if entry.admitted or entry.message_id != message_id:
+                        continue
+                    same_channel = (
+                        entry.source.platform == source.platform
+                        and entry.source.chat_id == source.chat_id
+                        and entry.source.thread_id == source.thread_id
+                    )
+                    same_user = entry.source.user_id == source.user_id or not source.user_id
+                    if same_channel and same_user:
                         entry.admitted = True
-                        entry.session_key = session_key
                         return True
-            # Priority 2: exact source + cleaned text match (when platform omits message_id).
+            # Priority 2: exact source identity + cleaned text match (no message_id).
             for entry in reversed(self._pending):
                 if (
                     not entry.admitted
@@ -127,7 +139,6 @@ class TurnOverrideStore:
                     and entry.cleaned_text == norm_text
                 ):
                     entry.admitted = True
-                    entry.session_key = session_key
                     return True
             return False
 
@@ -147,15 +158,20 @@ class TurnOverrideStore:
         with self._lock:
             self._prune_locked(now)
 
-            # Priority 1: exact session_id match on an admitted entry.
+            # Priority 1: exact session_id match on an admitted entry whose content matches.
             if session_id:
                 for idx, entry in enumerate(self._pending):
-                    if entry.admitted and entry.session_id and entry.session_id == session_id:
+                    if (
+                        entry.admitted
+                        and entry.session_id
+                        and entry.session_id == session_id
+                        and _text_matches_entry(entry, norm_text, has_media)
+                    ):
                         return self._pending.pop(idx).override
 
             # Priority 2: brand-new session (no session_id yet at pre_gateway_dispatch time),
             # matched strictly among admitted entries on the same platform.
-            admitted_same_platform = [
+            admitted_new = [
                 (idx, entry)
                 for idx, entry in enumerate(self._pending)
                 if entry.admitted
@@ -163,19 +179,16 @@ class TurnOverrideStore:
                 and (not norm_platform or entry.source.platform == norm_platform)
             ]
 
-            # 2a: exact cleaned text match
             if norm_text:
-                for idx, entry in admitted_same_platform:
+                for idx, entry in admitted_new:
                     if entry.cleaned_text and entry.cleaned_text == norm_text:
                         return self._pending.pop(idx).override
-                # 2b: gateway wrapped the prompt with reply/sender context
-                for idx, entry in admitted_same_platform:
+                for idx, entry in admitted_new:
                     if entry.cleaned_text and entry.cleaned_text in norm_text:
                         return self._pending.pop(idx).override
 
-            # 2c: media attachment whose caption was flag-only (cleaned_text == "")
-            for idx, entry in admitted_same_platform:
-                if entry.has_media and not entry.cleaned_text and (has_media or bool(norm_text)):
+            for idx, entry in admitted_new:
+                if entry.has_media and not entry.cleaned_text and (has_media or not norm_text):
                     return self._pending.pop(idx).override
 
             return None

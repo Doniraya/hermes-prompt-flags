@@ -366,11 +366,12 @@ def test_cli_fallback_strips_flags_and_persists_through_tool_loop() -> None:
     assert res_1["request"]["model"] == "gemini-3.8-flash"
     assert res_1["request"]["reasoning_effort"] == "low"
 
-    # Follow-up tool-loop call in the same turn sees already-cleaned history, keeps override.
+    # Follow-up tool-loop call in the same turn receives the original unstripped user
+    # message from Hermes' conversation history; middleware must strip it on every call.
     req_2: dict[str, Any] = {
         "model": "claude-opus-4-7",
         "messages": [
-            {"role": "user", "content": "Summarize README"},
+            {"role": "user", "content": "\u2014fast Summarize README"},
             {"role": "assistant", "content": ""},
             {"role": "tool", "content": "file contents"},
         ],
@@ -384,6 +385,7 @@ def test_cli_fallback_strips_flags_and_persists_through_tool_loop() -> None:
         api_call_count=2,
     )
     assert res_2 is not None
+    assert res_2["request"]["messages"][0]["content"] == "Summarize README"
     assert res_2["request"]["model"] == "gemini-3.8-flash"
     assert res_2["request"]["reasoning_effort"] == "low"
 

@@ -8,13 +8,13 @@ from typing import Any
 
 from .formatting import append_receipt, format_flag_only_reply, format_flags_help, format_receipt
 from .models import PluginSettings
-from .parser import parse_prompt_flags
-from .store import SourceIdentity, TurnOverrideStore
-from .wire import (
-    apply_override_to_request,
+from .parser import (
     extract_last_user_snapshot,
+    parse_prompt_flags,
     strip_flags_from_last_user_message,
 )
+from .store import SourceIdentity, TurnOverrideStore
+from .wire import apply_override_to_request
 
 PLUGIN_ID = "hermes-prompt-flags"
 
@@ -160,6 +160,7 @@ class PromptFlagsPlugin:
         **_extra: Any,
     ) -> dict[str, Any] | None:
         """Confirm authorized pending overrides and reply cleanly to flag-only messages."""
+        del session_key
         try:
             settings = self._load_settings()
             if not settings.enabled:
@@ -169,21 +170,19 @@ class PromptFlagsPlugin:
             msg_id = str(message_id or "")
             safe_text = text if isinstance(text, str) else ""
 
-            # First check if a pre_gateway_dispatch override is waiting for this message.
             admitted = self._store.confirm_admission(
                 source=src,
-                session_key=str(session_key or ""),
                 message_id=msg_id,
                 text=safe_text,
             )
             if admitted:
                 return None
 
-            # Otherwise check for an authorized flag-only text message and reply with help.
             if safe_text:
                 parsed = parse_prompt_flags(safe_text, settings)
-                if parsed.flag_only and not parsed.override.is_empty:
-                    reply = format_flag_only_reply(parsed.matched_flags, settings)
+                if parsed.flag_only and (parsed.matched_flags or parsed.ignored_flags):
+                    all_flags = parsed.matched_flags or parsed.ignored_flags
+                    reply = format_flag_only_reply(all_flags, settings)
                     return {"action": "handled", "reply": reply}
             return None
         except Exception:
@@ -198,6 +197,7 @@ class PromptFlagsPlugin:
         turn_id: str = "",
         platform: str = "",
         model: str = "",
+        provider: str = "",
         base_url: str = "",
         api_mode: str = "",
         api_call_count: int = 1,
@@ -235,6 +235,12 @@ class PromptFlagsPlugin:
 
                 if override is not None and not override.is_empty and tid:
                     self._store.activate_turn(sid, tid, override)
+            else:
+                # On tool-loop calls 2+ of a fallback-parsed turn, Hermes replays the
+                # original unstripped user message from memory; strip it on every call.
+                working_request, parsed = strip_flags_from_last_user_message(request, settings)
+                if parsed is not None:
+                    stripped_in_middleware = True
 
             if override is None or override.is_empty:
                 return None
@@ -244,12 +250,13 @@ class PromptFlagsPlugin:
                 override,
                 api_mode=str(api_mode or ""),
                 model=str(model or ""),
+                provider=str(provider or ""),
                 base_url=str(base_url or ""),
             )
             if not changed and not stripped_in_middleware:
                 return None
 
-            reason = format_receipt(override, settings).strip("_") or "prompt flags applied"
+            reason = format_receipt(override).strip("_") or "prompt flags applied"
             return {
                 "request": updated_request,
                 "source": PLUGIN_ID,
@@ -284,7 +291,7 @@ class PromptFlagsPlugin:
             if override is None or override.is_empty:
                 return None
 
-            updated = append_receipt(response_text, override, settings)
+            updated = append_receipt(response_text, override)
             return updated if updated != response_text else None
         except Exception:
             logger.debug("hermes-prompt-flags: transform_llm_output failed", exc_info=True)

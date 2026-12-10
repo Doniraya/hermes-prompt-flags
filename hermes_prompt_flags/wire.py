@@ -1,12 +1,11 @@
-"""Provider wire-shaping adapter and fallback user-message flag stripper."""
+"""Provider wire-shaping adapter for chat_completions, codex_responses, and anthropic_messages."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import Any
 
-from .models import EFFORT_LEVELS, ParseResult, PluginSettings, TurnOverride
-from .parser import parse_prompt_flags
+from .models import EFFORT_LEVELS, TurnOverride
 
 _OPENAI_COMPAT_EFFORTS: tuple[str, ...] = EFFORT_LEVELS
 _CODEX_GPT56_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
@@ -63,7 +62,6 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS: tuple[str, ...] = (
     "claude-sonnet-4-6",
     "claude-sonnet-4.6",
 )
-_TEXT_PART_TYPES: frozenset[str] = frozenset({"text", "input_text"})
 
 
 def _local_clamp_effort(
@@ -94,7 +92,7 @@ def _local_clamp_effort(
     return pool[0]
 
 
-def _clamp_for_chat(effort: str, model: str, base_url: str) -> str:
+def _clamp_for_chat(effort: str, model: str, provider: str, base_url: str) -> str:
     """Use Hermes' canonical clamp_effort when importable, else local ladder clamping."""
     try:
         from agent.reasoning_effort import (  # type: ignore[import-not-found]
@@ -104,7 +102,7 @@ def _clamp_for_chat(effort: str, model: str, base_url: str) -> str:
         )
 
         supported = chat_endpoint_efforts(model, base_url)
-        overrides = route_effort_overrides("custom", model, base_url)
+        overrides = route_effort_overrides(provider or "custom", model, base_url)
         result = clamp_effort(effort, supported, overrides)
         if isinstance(result, str) and result:
             return result
@@ -145,8 +143,20 @@ def _infer_api_mode(request: dict[str, Any], api_mode: str) -> str:
     return "chat_completions"
 
 
-def _apply_chat_effort(updated: dict[str, Any], effort: str, model: str, base_url: str) -> None:
-    clamped = _clamp_for_chat(effort, model, base_url)
+def _strip_output_config_effort(updated: dict[str, Any]) -> None:
+    out_cfg = updated.get("output_config")
+    if isinstance(out_cfg, dict) and "effort" in out_cfg:
+        new_out_cfg = {k: v for k, v in out_cfg.items() if k != "effort"}
+        if new_out_cfg:
+            updated["output_config"] = new_out_cfg
+        else:
+            updated.pop("output_config", None)
+
+
+def _apply_chat_effort(
+    updated: dict[str, Any], effort: str, model: str, provider: str, base_url: str
+) -> None:
+    clamped = _clamp_for_chat(effort, model, provider, base_url)
 
     if "reasoning_effort" in updated:
         updated["reasoning_effort"] = clamped
@@ -191,31 +201,28 @@ def _apply_codex_effort(updated: dict[str, Any], effort: str, model: str) -> Non
 
 
 def _is_anthropic_adaptive(model: str, existing_thinking: Any) -> bool:
+    """Classify adaptive vs legacy manual thinking using *model* first, then wire shape."""
+    model_low = model.strip().lower()
+    if model_low:
+        if "kimi" in model_low or "moonshot" in model_low:
+            return True
+        if "claude" in model_low:
+            return not any(sub in model_low for sub in _LEGACY_MANUAL_CLAUDE_SUBSTRINGS)
+        return False
+
     if isinstance(existing_thinking, dict):
         t_type = existing_thinking.get("type")
-        if t_type == "enabled" and "budget_tokens" in existing_thinking:
-            return False
         if t_type == "adaptive":
             return True
-
-    model_low = model.strip().lower()
-    if "kimi" in model_low or "moonshot" in model_low:
-        return True
-    if "claude" not in model_low:
-        return False
-    return not any(sub in model_low for sub in _LEGACY_MANUAL_CLAUDE_SUBSTRINGS)
+        if t_type == "enabled" and "budget_tokens" in existing_thinking:
+            return False
+    return False
 
 
 def _apply_anthropic_effort(updated: dict[str, Any], effort: str, model: str) -> None:
     if effort == "none":
         updated.pop("thinking", None)
-        out_cfg = updated.get("output_config")
-        if isinstance(out_cfg, dict):
-            new_out_cfg = {k: v for k, v in out_cfg.items() if k != "effort"}
-            if new_out_cfg:
-                updated["output_config"] = new_out_cfg
-            else:
-                updated.pop("output_config", None)
+        _strip_output_config_effort(updated)
         return
 
     existing_thinking = updated.get("thinking")
@@ -238,13 +245,7 @@ def _apply_anthropic_effort(updated: dict[str, Any], effort: str, model: str) ->
     # Legacy manual thinking (budget_tokens)
     budget = _ANTHROPIC_THINKING_BUDGET.get(effort, 8000)
     updated["thinking"] = {"type": "enabled", "budget_tokens": budget}
-    out_cfg = updated.get("output_config")
-    if isinstance(out_cfg, dict) and "effort" in out_cfg:
-        new_out_cfg = {k: v for k, v in out_cfg.items() if k != "effort"}
-        if new_out_cfg:
-            updated["output_config"] = new_out_cfg
-        else:
-            updated.pop("output_config", None)
+    _strip_output_config_effort(updated)
     updated["temperature"] = 1
     current_max = updated.get("max_tokens")
     if isinstance(current_max, int) and current_max < budget + 4096:
@@ -257,6 +258,7 @@ def apply_override_to_request(
     *,
     api_mode: str = "",
     model: str = "",
+    provider: str = "",
     base_url: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """Return a shallow-copied request with *override* shaped for *api_mode*."""
@@ -275,152 +277,37 @@ def apply_override_to_request(
         updated.pop("tools", None)
         updated.pop("tool_choice", None)
 
-    if override.max_tokens is not None:
-        if effective_mode == "codex_responses" or "max_output_tokens" in updated:
+    if effective_mode == "codex_responses":
+        if override.max_tokens is not None:
             updated["max_output_tokens"] = override.max_tokens
-        else:
-            updated["max_tokens"] = override.max_tokens
-
-    if override.reasoning_effort is not None:
-        if effective_mode == "codex_responses":
+        if override.reasoning_effort is not None:
             _apply_codex_effort(updated, override.reasoning_effort, effective_model)
-        elif effective_mode == "anthropic_messages":
-            _apply_anthropic_effort(updated, override.reasoning_effort, effective_model)
-        else:
-            _apply_chat_effort(updated, override.reasoning_effort, effective_model, base_url)
-
-    if override.temperature is not None:
-        # Preserve Anthropic manual-thinking requirement (temperature=1) when active.
-        thinking = updated.get("thinking")
-        manual_thinking_active = (
-            effective_mode == "anthropic_messages"
-            and isinstance(thinking, dict)
-            and thinking.get("type") == "enabled"
-        )
-        if not manual_thinking_active:
+        if override.temperature is not None:
             updated["temperature"] = override.temperature
+        return updated, True
 
-    return updated, True
+    if effective_mode == "anthropic_messages":
+        if override.max_tokens is not None:
+            updated["max_tokens"] = override.max_tokens
+        if override.reasoning_effort is not None:
+            _apply_anthropic_effort(updated, override.reasoning_effort, effective_model)
+        if override.temperature is not None:
+            thinking = updated.get("thinking")
+            manual_thinking_active = (
+                isinstance(thinking, dict) and thinking.get("type") == "enabled"
+            )
+            if not manual_thinking_active:
+                updated["temperature"] = override.temperature
+        return updated, True
 
-
-def _message_list_key(request: dict[str, Any]) -> str | None:
-    if isinstance(request.get("messages"), list):
-        return "messages"
-    if isinstance(request.get("input"), list):
-        return "input"
-    return None
-
-
-def _last_user_index(messages: list[Any]) -> int | None:
-    for idx in range(len(messages) - 1, -1, -1):
-        msg = messages[idx]
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            return idx
-    return None
-
-
-def extract_last_user_snapshot(request: dict[str, Any]) -> tuple[str, bool]:
-    """Extract (text, has_media) from the latest user message in *request*."""
-    key = _message_list_key(request)
-    if key is None:
-        return "", False
-    messages = request[key]
-    idx = _last_user_index(messages)
-    if idx is None:
-        return "", False
-
-    content = messages[idx].get("content")
-    if isinstance(content, str):
-        return content, False
-    if isinstance(content, list):
-        text_parts: list[str] = []
-        has_media = False
-        for part in content:
-            if not isinstance(part, dict):
-                continue
-            p_type = str(part.get("type") or "")
-            if p_type in _TEXT_PART_TYPES and isinstance(part.get("text"), str):
-                text_parts.append(part["text"])
-            elif p_type:
-                has_media = True
-        return "\n".join(text_parts), has_media
-    return "", False
-
-
-def strip_flags_from_last_user_message(
-    request: dict[str, Any],
-    settings: PluginSettings,
-) -> tuple[dict[str, Any], ParseResult | None]:
-    """Fallback parser for CLI / Web / busy-queue turns where gateway hook did not run.
-
-    Never mutates *request* in-place, and never produces an empty user message for a
-    flag-only text-only prompt.
-    """
-    if not settings.enabled:
-        return request, None
-
-    key = _message_list_key(request)
-    if key is None:
-        return request, None
-    messages = request[key]
-    idx = _last_user_index(messages)
-    if idx is None:
-        return request, None
-
-    msg = messages[idx]
-    content = msg.get("content")
-
-    if isinstance(content, str):
-        parsed = parse_prompt_flags(content, settings)
-        if parsed.override.is_empty or parsed.flag_only:
-            return request, None
-        new_messages = list(messages)
-        new_msg = dict(msg)
-        new_msg["content"] = parsed.cleaned_text
-        new_messages[idx] = new_msg
-        updated = dict(request)
-        updated[key] = new_messages
-        return updated, parsed
-
-    if isinstance(content, list):
-        has_media = any(
-            isinstance(part, dict)
-            and str(part.get("type") or "") not in ("", *_TEXT_PART_TYPES)
-            for part in content
+    # Default: chat_completions (OpenAI-compatible, OpenRouter, xAI, Ollama, custom proxies)
+    if override.max_tokens is not None:
+        key = "max_output_tokens" if "max_output_tokens" in updated else "max_tokens"
+        updated[key] = override.max_tokens
+    if override.reasoning_effort is not None:
+        _apply_chat_effort(
+            updated, override.reasoning_effort, effective_model, provider, base_url
         )
-        # Find the last text block to strip flags from without touching attachment refs.
-        target_part_idx: int | None = None
-        for p_idx in range(len(content) - 1, -1, -1):
-            part = content[p_idx]
-            if (
-                isinstance(part, dict)
-                and str(part.get("type") or "") in _TEXT_PART_TYPES
-                and isinstance(part.get("text"), str)
-                and part["text"].strip()
-            ):
-                target_part_idx = p_idx
-                break
-        if target_part_idx is None:
-            return request, None
-
-        raw_text = content[target_part_idx]["text"]
-        parsed = parse_prompt_flags(raw_text, settings)
-        if parsed.override.is_empty:
-            return request, None
-        if parsed.flag_only and not has_media:
-            return request, None
-
-        new_content = list(content)
-        new_part = dict(content[target_part_idx])
-        new_part["text"] = parsed.cleaned_text
-        new_content[target_part_idx] = new_part
-
-        new_messages = list(messages)
-        new_msg = dict(msg)
-        new_msg["content"] = new_content
-        new_messages[idx] = new_msg
-        updated = dict(request)
-        updated[key] = new_messages
-        return updated, parsed
-
-    return request, None
+    if override.temperature is not None:
+        updated["temperature"] = override.temperature
+    return updated, True

@@ -4,25 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from hermes_prompt_flags.models import PluginSettings
 from hermes_prompt_flags.parser import parse_prompt_flags
-
-
-def _settings(**overrides: object) -> PluginSettings:
-    raw: dict[str, object] = {
-        "enabled": True,
-        "allow_model_override": True,
-        "allowed_models": [],
-        "presets": {
-            "fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"},
-            "deep": {"reasoning_effort": "xhigh", "temperature": 0.2},
-            "chat": {"reasoning_effort": "low", "tools": False, "max_tokens": 1024},
-        },
-        "show_receipt": False,
-        "locale": "en",
-    }
-    raw.update(overrides)
-    return PluginSettings.from_config(raw.get)
+from tests.conftest import make_settings
 
 
 @pytest.mark.parametrize(
@@ -40,7 +23,7 @@ def _settings(**overrides: object) -> PluginSettings:
     ],
 )
 def test_parses_builtin_effort_flags_at_prefix_and_suffix(flag: str, expected_effort: str) -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     prefix = parse_prompt_flags(f"{flag} Explain the diff", cfg)
     assert prefix.cleaned_text == "Explain the diff"
@@ -54,7 +37,7 @@ def test_parses_builtin_effort_flags_at_prefix_and_suffix(flag: str, expected_ef
 
 
 def test_parses_multiple_adjacent_flags_and_notools_and_model() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     res = parse_prompt_flags(
         "--xhigh --notools Summarize this --model=claude-opus-4-7",
@@ -68,7 +51,7 @@ def test_parses_multiple_adjacent_flags_and_notools_and_model() -> None:
 
 
 def test_normalizes_mobile_em_dash_and_en_dash_prefixes() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     em_prefix = parse_prompt_flags("\u2014xhigh \u2014notools Solve this", cfg)
     assert em_prefix.cleaned_text == "Solve this"
@@ -86,7 +69,7 @@ def test_normalizes_mobile_em_dash_and_en_dash_prefixes() -> None:
 
 
 def test_preserves_prose_em_dash_and_unknown_flags_untouched() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     git_msg = "git commit --amend --no-edit"
     res_git = parse_prompt_flags(git_msg, cfg)
@@ -111,7 +94,7 @@ def test_preserves_prose_em_dash_and_unknown_flags_untouched() -> None:
 
 
 def test_never_strips_flags_in_middle_of_prose_or_code_blocks() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     mid = "Please compare --low and --xhigh modes for me"
     res_mid = parse_prompt_flags(mid, cfg)
@@ -133,9 +116,14 @@ def test_never_strips_flags_in_middle_of_prose_or_code_blocks() -> None:
     assert res_fs.cleaned_text == fenced_suffix
     assert res_fs.override.is_empty
 
+    unclosed_tilde = "~~~bash\n--xhigh"
+    res_tilde = parse_prompt_flags(unclosed_tilde, cfg)
+    assert res_tilde.cleaned_text == unclosed_tilde
+    assert res_tilde.override.is_empty
+
 
 def test_conflicting_flags_last_flag_wins() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     res = parse_prompt_flags("--low Analyze the architecture --xhigh", cfg)
     assert res.cleaned_text == "Analyze the architecture"
@@ -152,7 +140,7 @@ def test_conflicting_flags_last_flag_wins() -> None:
 
 
 def test_flag_only_message_is_detected() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     res = parse_prompt_flags("--xhigh --notools", cfg)
     assert res.cleaned_text == ""
@@ -161,20 +149,33 @@ def test_flag_only_message_is_detected() -> None:
     assert res.override.tools is False
 
 
-def test_model_override_policy_blocks_adhoc_but_allows_presets() -> None:
-    # allow_model_override = False: ad-hoc --model is ignored, preset model still works.
-    restricted = _settings(allow_model_override=False)
+def test_model_override_policy_blocks_adhoc_but_allows_adjacent_flags_and_presets() -> None:
+    # allow_model_override = False: ad-hoc --model alone passes through untouched.
+    restricted = make_settings(allow_model_override=False)
     res_adhoc = parse_prompt_flags("--model=gpt-5.4 Explain", restricted)
     assert res_adhoc.override.model is None
     assert res_adhoc.cleaned_text == "--model=gpt-5.4 Explain"
 
+    # Adjacent allowed flags still apply when --model is disallowed (both prefix and suffix).
+    res_prefix_combo = parse_prompt_flags("--model=gpt-5.4 --xhigh Explain", restricted)
+    assert res_prefix_combo.cleaned_text == "Explain"
+    assert res_prefix_combo.override.model is None
+    assert res_prefix_combo.override.reasoning_effort == "xhigh"
+    assert res_prefix_combo.ignored_flags == ("--model=gpt-5.4",)
+
+    res_suffix_combo = parse_prompt_flags("Explain --notools --model=gpt-5.4", restricted)
+    assert res_suffix_combo.cleaned_text == "Explain"
+    assert res_suffix_combo.override.model is None
+    assert res_suffix_combo.override.tools is False
+
+    # Preset with model continues to work when allow_model_override=False.
     res_preset = parse_prompt_flags("--fast Explain", restricted)
     assert res_preset.cleaned_text == "Explain"
     assert res_preset.override.model == "gemini-3.8-flash"
     assert res_preset.override.reasoning_effort == "low"
 
     # allowed_models allowlist: listed model succeeds, unlisted model is ignored.
-    allowlisted = _settings(
+    allowlisted = make_settings(
         allow_model_override=True,
         allowed_models=["gemini-3.8-flash", "claude-opus-4-7"],
     )
@@ -188,7 +189,7 @@ def test_model_override_policy_blocks_adhoc_but_allows_presets() -> None:
 
 
 def test_presets_apply_all_supported_fields_and_preserve_multiline_prompt() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     res = parse_prompt_flags("--chat\nLine 1\n  Line 2\n--deep", cfg)
     assert res.cleaned_text == "Line 1\n  Line 2"
@@ -199,7 +200,7 @@ def test_presets_apply_all_supported_fields_and_preserve_multiline_prompt() -> N
 
 
 def test_slash_commands_are_never_parsed_for_flags() -> None:
-    cfg = _settings()
+    cfg = make_settings()
 
     cmd = "/flags --xhigh"
     res = parse_prompt_flags(cmd, cfg)
