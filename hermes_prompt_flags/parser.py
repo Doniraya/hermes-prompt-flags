@@ -191,10 +191,23 @@ def _message_list_key(request: dict[str, Any]) -> str | None:
     return None
 
 
+def _is_empty_or_tool_result_only(content: Any) -> bool:
+    """Return True for empty list or Anthropic tool_result-only user messages."""
+    if not isinstance(content, list):
+        return False
+    if not content:
+        return True
+    return all(isinstance(part, dict) and part.get("type") == "tool_result" for part in content)
+
+
 def _last_user_index(messages: list[Any]) -> int | None:
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
-        if isinstance(msg, dict) and msg.get("role") == "user":
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "user"
+            and not _is_empty_or_tool_result_only(msg.get("content"))
+        ):
             return idx
     return None
 

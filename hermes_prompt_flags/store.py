@@ -43,12 +43,13 @@ def _cap_dict(mapping: dict[tuple[str, str], TurnOverride], limit: int) -> None:
             mapping.pop(key, None)
 
 
-def _text_matches_entry(entry: _PendingEntry, norm_text: str, has_media: bool) -> bool:
+def _session_entry_matches(entry: _PendingEntry, norm_text: str) -> bool:
+    """Match an admitted session-scoped entry; media-only entries match text-wrapped docs."""
     if entry.cleaned_text:
         return bool(norm_text) and (
             entry.cleaned_text == norm_text or entry.cleaned_text in norm_text
         )
-    return entry.has_media and (has_media or not norm_text)
+    return entry.has_media
 
 
 class TurnOverrideStore:
@@ -159,13 +160,16 @@ class TurnOverrideStore:
             self._prune_locked(now)
 
             # Priority 1: exact session_id match on an admitted entry whose content matches.
+            # Non-image document attachments (e.g. PDF/TXT) with flag-only captions may be
+            # rendered as plain-text wrappers in llm_request (has_media=False, non-empty text);
+            # exact session_id scoping prevents cross-session theft.
             if session_id:
                 for idx, entry in enumerate(self._pending):
                     if (
                         entry.admitted
                         and entry.session_id
                         and entry.session_id == session_id
-                        and _text_matches_entry(entry, norm_text, has_media)
+                        and _session_entry_matches(entry, norm_text)
                     ):
                         return self._pending.pop(idx).override
 

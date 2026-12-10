@@ -70,6 +70,16 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS: tuple[str, ...] = (
     "claude-sonnet-4-6",
     "claude-sonnet-4.6",
 )
+_BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS: tuple[str, ...] = (
+    "claude-sonnet-5-5",
+    "claude-sonnet-5.5",
+)
+_MANDATORY_THINKING_CLAUDE_SUBSTRINGS: tuple[str, ...] = (
+    "claude-fable",
+    "claude-mythos",
+    "claude-opus-5-5",
+    "claude-opus-5.5",
+)
 
 
 def _clamp_effort(
@@ -188,6 +198,17 @@ def _apply_codex_effort(updated: dict[str, Any], effort: str, model: str) -> Non
     updated["reasoning"] = new_reasoning
 
 
+def _forbids_sampling_params(model: str) -> bool:
+    """Return True for Claude 4.7+ models that reject temperature, top_p, and top_k."""
+    model_low = model.strip().lower()
+    if "claude" not in model_low:
+        return False
+    return not any(
+        sub in model_low
+        for sub in (*_LEGACY_MANUAL_CLAUDE_SUBSTRINGS, *_NO_XHIGH_CLAUDE_SUBSTRINGS)
+    )
+
+
 def _is_anthropic_adaptive(model: str, existing_thinking: Any) -> bool:
     """Classify adaptive vs legacy manual thinking using *model* first, then wire shape."""
     model_low = model.strip().lower()
@@ -208,12 +229,20 @@ def _is_anthropic_adaptive(model: str, existing_thinking: Any) -> bool:
 
 
 def _apply_anthropic_effort(updated: dict[str, Any], effort: str, model: str) -> None:
+    existing_thinking = updated.get("thinking")
     if effort == "none":
-        updated.pop("thinking", None)
+        model_low = model.strip().lower()
+        if any(sub in model_low for sub in _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS):
+            updated["thinking"] = {"type": "between_tools"}
+        elif any(sub in model_low for sub in _MANDATORY_THINKING_CLAUDE_SUBSTRINGS):
+            updated.pop("thinking", None)
+        elif _is_anthropic_adaptive(model, existing_thinking):
+            updated["thinking"] = {"type": "disabled"}
+        else:
+            updated.pop("thinking", None)
         _strip_output_config_effort(updated)
         return
 
-    existing_thinking = updated.get("thinking")
     if _is_anthropic_adaptive(model, existing_thinking):
         mapped = _ANTHROPIC_ADAPTIVE_MAP.get(effort, "medium")
         model_low = model.strip().lower()
@@ -276,7 +305,7 @@ def apply_override_to_request(
             _apply_codex_effort(updated, override.reasoning_effort, effective_model)
         if override.temperature is not None:
             updated["temperature"] = override.temperature
-        return updated, True
+        return updated, updated != request
 
     if effective_mode == "anthropic_messages":
         if override.tools is False:
@@ -285,14 +314,17 @@ def apply_override_to_request(
             updated["max_tokens"] = override.max_tokens
         if override.reasoning_effort is not None:
             _apply_anthropic_effort(updated, override.reasoning_effort, effective_model)
-        if override.temperature is not None:
+        if _forbids_sampling_params(effective_model):
+            for param in ("temperature", "top_p", "top_k"):
+                updated.pop(param, None)
+        elif override.temperature is not None:
             thinking = updated.get("thinking")
             manual_thinking_active = (
                 isinstance(thinking, dict) and thinking.get("type") == "enabled"
             )
             if not manual_thinking_active:
                 updated["temperature"] = override.temperature
-        return updated, True
+        return updated, updated != request
 
     # Default: chat_completions (OpenAI-compatible, OpenRouter, xAI, Ollama, custom proxies)
     if override.tools is False:
@@ -304,4 +336,4 @@ def apply_override_to_request(
         _apply_chat_effort(updated, override.reasoning_effort, effective_model)
     if override.temperature is not None:
         updated["temperature"] = override.temperature
-    return updated, True
+    return updated, updated != request

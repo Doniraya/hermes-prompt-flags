@@ -190,3 +190,40 @@ def test_media_caption_pending_matches_multimodal_turn_but_not_unrelated_text_tu
         has_media=True,
     )
     assert consumed == override
+
+
+def test_session_scoped_media_caption_pending_matches_text_wrapped_document() -> None:
+    store = TurnOverrideStore()
+    src = SourceIdentity(platform="telegram", chat_id="55", thread_id="", user_id="7")
+    override = TurnOverride(reasoning_effort="xhigh")
+
+    store.record_pending(
+        source=src,
+        override=override,
+        cleaned_text="",
+        has_media=True,
+        message_id="doc-1",
+        session_id="sess-doc",
+        ttl_seconds=60.0,
+    )
+    assert store.confirm_admission(source=src, message_id="doc-1", text="")
+
+    # Different session cannot steal the override even with text-wrapped content.
+    assert (
+        store.consume_pending(
+            session_id="sess-other",
+            platform="telegram",
+            user_text="[Attached file: report.pdf]",
+            has_media=False,
+        )
+        is None
+    )
+
+    # Exact session_id matches the text-wrapped document prompt when has_media is False.
+    consumed = store.consume_pending(
+        session_id="sess-doc",
+        platform="telegram",
+        user_text="[Attached file: report.pdf]",
+        has_media=False,
+    )
+    assert consumed == override

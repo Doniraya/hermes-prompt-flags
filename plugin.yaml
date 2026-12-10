@@ -1,5 +1,5 @@
 name: hermes-prompt-flags
-version: "0.1.0"
+version: "0.1.1"
 description: "Per-message CLI-style flags (--xhigh, --notools, --model=..., and custom presets) to override reasoning effort, tools, or model for a single turn."
 author: "Doniraya"
 license: MIT

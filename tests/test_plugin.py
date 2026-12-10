@@ -346,6 +346,54 @@ def test_flag_only_message_returns_help_reply_while_media_caption_proceeds() -> 
     assert mw_res["request"]["reasoning_effort"] == "high"
 
 
+def test_gateway_document_with_flag_only_caption_applies_override_to_text_wrapped_prompt() -> None:
+    ctx = _register_plugin()
+    pre_hook = ctx.hooks["pre_gateway_dispatch"]
+    post_hook = ctx.hooks["post_gateway_admission"]
+    llm_mw = ctx.middleware["llm_request"]
+
+    doc_event = FakeMessageEvent(
+        text="--xhigh",
+        message_id="m-doc-1",
+        media_urls=["/tmp/report.pdf"],
+    )
+    assert pre_hook(
+        event=doc_event,
+        gateway=None,
+        session_store=None,
+        session_id="sess-doc-1",
+    ) == {"action": "rewrite", "text": ""}
+
+    assert (
+        post_hook(
+            session_key="agent:main:telegram:dm:1001",
+            platform="telegram",
+            source=doc_event.source.to_dict(),
+            message_id="m-doc-1",
+            text="",
+        )
+        is None
+    )
+
+    # Non-image document rendered by Hermes into a plain-text wrapper (has_media=False).
+    doc_req: dict[str, Any] = {
+        "model": "gpt-5.4",
+        "messages": [
+            {"role": "user", "content": "[Attached file: /tmp/report.pdf]\nQuarterly summary"}
+        ],
+    }
+    mw_res = llm_mw(
+        request=doc_req,
+        session_id="sess-doc-1",
+        turn_id="turn-doc-1",
+        platform="telegram",
+        api_mode="chat_completions",
+        api_call_count=1,
+    )
+    assert mw_res is not None
+    assert mw_res["request"]["reasoning_effort"] == "xhigh"
+
+
 def test_cli_fallback_strips_flags_and_persists_through_tool_loop() -> None:
     ctx = _register_plugin(
         {"presets": {"fast": {"model": "gemini-3.8-flash", "reasoning_effort": "low"}}}
@@ -391,6 +439,59 @@ def test_cli_fallback_strips_flags_and_persists_through_tool_loop() -> None:
     assert res_2["request"]["messages"][0]["content"] == "Summarize README"
     assert res_2["request"]["model"] == "gemini-3.8-flash"
     assert res_2["request"]["reasoning_effort"] == "low"
+
+
+def test_anthropic_cli_fallback_strips_flags_across_tool_result_loop() -> None:
+    ctx = _register_plugin()
+    llm_mw = ctx.middleware["llm_request"]
+
+    req_1: dict[str, Any] = {
+        "model": "claude-opus-4-7",
+        "messages": [{"role": "user", "content": "--xhigh Inspect build logs"}],
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "medium"},
+    }
+    res_1 = llm_mw(
+        request=req_1,
+        session_id="cli-anth",
+        turn_id="anth-turn-1",
+        platform="cli",
+        api_mode="anthropic_messages",
+        api_call_count=1,
+    )
+    assert res_1 is not None
+    assert res_1["request"]["messages"][0]["content"] == "Inspect build logs"
+    assert res_1["request"]["output_config"] == {"effort": "xhigh"}
+
+    req_2: dict[str, Any] = {
+        "model": "claude-opus-4-7",
+        "messages": [
+            {"role": "user", "content": "--xhigh Inspect build logs"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "terminal", "input": {"cmd": "ls"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "ok"}],
+            },
+        ],
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "medium"},
+    }
+    res_2 = llm_mw(
+        request=req_2,
+        session_id="cli-anth",
+        turn_id="anth-turn-1",
+        platform="cli",
+        api_mode="anthropic_messages",
+        api_call_count=2,
+    )
+    assert res_2 is not None
+    assert res_2["request"]["messages"][0]["content"] == "Inspect build logs"
+    assert res_2["request"]["output_config"] == {"effort": "xhigh"}
 
 
 def test_flags_command_and_disabled_setting() -> None:

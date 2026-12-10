@@ -1,3 +1,5 @@
+![hermes-prompt-flags](assets/banner.png)
+
 # hermes-prompt-flags
 
 Per-message CLI-style prompt flags (`--xhigh`, `--notools`, `--model=<id>`, and custom presets) for [Hermes Agent](https://github.com/NousResearch/hermes-agent) to override reasoning effort, tools, or model for a single turn.
@@ -109,7 +111,7 @@ Inside `llm_request` middleware, overrides are shaped cleanly for all three Herm
 
 - **`chat_completions`** (OpenAI-compatible, custom proxies, OpenRouter, xAI, Ollama): preserves the existing carrier style (`reasoning_effort`, `extra_body.reasoning_effort`, or `extra_body.reasoning.effort`), falling back to `reasoning_effort`, with local effort clamping. When `--notools` is active and `tools` are present, keeps `tools` intact (preserving the prompt cache and preventing providers from auto-reconstructing tools from prior `tool_calls` history) and sets `tool_choice="none"`.
 - **`codex_responses`**: updates `reasoning.effort` with local Codex wire clamping (`minimal` → `low`, `none` handled cleanly per model tier), maps preset `max_tokens` to `max_output_tokens`, and sets `tool_choice="none"` when `--notools` is active with `tools` present.
-- **`anthropic_messages`**: removes `thinking` and `output_config.effort` on `--none`; maps `minimal..max` to adaptive `thinking` + `output_config.effort` on Claude 4.6+ / Kimi or manual `thinking.budget_tokens` on legacy models; sets `tool_choice={"type": "none"}` when `--notools` is active with `tools` present (preserving `tools` and the prompt cache).
+- **`anthropic_messages`**: on `--none`, strips `output_config.effort` and sends `thinking={"type": "disabled"}` on adaptive models (Claude 4.6, 4.7, 4.8+, Kimi/Moonshot), `thinking={"type": "between_tools"}` on Claude Sonnet 5.5, or omits `thinking` on mandatory-thinking families (Claude Opus 5.5, Fable, Mythos) and legacy manual-thinking models; maps `minimal..max` to adaptive `thinking` + `output_config.effort` on Claude 4.6+ / Kimi or manual `thinking.budget_tokens` on legacy models; safely omits preset `temperature` and strips inherited `temperature`/`top_p`/`top_k` on Claude 4.7+ models that forbid sampling parameters; sets `tool_choice={"type": "none"}` when `--notools` is active with `tools` present (preserving `tools` and the prompt cache).
 
 ## Disclosure
 
