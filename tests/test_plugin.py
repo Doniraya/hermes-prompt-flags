@@ -661,3 +661,42 @@ def test_production_code_uses_safe_stdlib_only() -> None:
                 assert node.func.id not in forbidden_calls, (
                     f"Forbidden builtin call {node.func.id!r} in {path.name}"
                 )
+
+
+def test_test_suite_stays_clean_for_hermes_install_scanner() -> None:
+    """Guardrail: tests/ (also scanned by hermes plugins validate) avoid risky/core imports."""
+    forbidden_roots = {
+        "subprocess",
+        "urllib",
+        "http",
+        "socket",
+        "ftplib",
+        "smtplib",
+        "ssl",
+        "ctypes",
+        "pickle",
+        "os",
+        "agent",
+        "gateway",
+        "hermes_cli",
+    }
+    forbidden_calls = {"eval", "exec", "compile", "__import__"}
+
+    for path in sorted((PLUGIN_DIR / "tests").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".", 1)[0]
+                    assert root not in forbidden_roots, (
+                        f"Forbidden import {alias.name!r} in tests/{path.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                root = (node.module or "").split(".", 1)[0]
+                assert root not in forbidden_roots, (
+                    f"Forbidden import from {node.module!r} in tests/{path.name}"
+                )
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, (
+                    f"Forbidden builtin call {node.func.id!r} in tests/{path.name}"
+                )
